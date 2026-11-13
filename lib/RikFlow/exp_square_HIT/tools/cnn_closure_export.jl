@@ -231,7 +231,35 @@ elseif XNOISE == "pl"
     prov = "fit_scale (lrs_scale_variant.jl): RF.fit_powerlaw_scale per QoI, clipped to the 1-10 TU range; Sigma_eps = Z_f'Z_f/N"
     @printf("  power law: beta %s\n", fmt(f.beta))
 end
-w = RF.cnn_weights(r.refit.ps.net, spec; seq_index, q_index = 1:NQ, bd, LR, Ws, T = XT)
+# A LINEAR run (cnn_mean_fit.jl RIKFLOW_CNN_ARCH = linear; step-4 mechanism test 1, 2026-11-13): g(z) = W [vec(A); Q] + b
+# with A[t, c] = z[seq_index[t, c]] (Lux's FlattenLayer: column-major, t fastest) and Q = z[1:NQ], so g(z) = M z + b. It
+# is deployed on the same network path with the map folded into the skip, Ws' = Ws + M, the network's convolutions
+# and dense layers at zero (tanh(0) = 0: they contribute nothing) and its output bias b as `cdec`; the translation
+# check below compares the deployed mean with the Lux predictions (pred.jld2) as for any CNN.
+const XARCH = get(P, "arch", :cnn)
+XARCH in (:cnn, :linear) || error("arch $XARCH")
+if XARCH === :linear
+    !isempty(XSKIP) || error("a linear run is deployed folded into its skip: give skip=<LinReg>")
+    Wl, bl = Float64.(r.refit.ps.net.layer_2.weight), Float64.(vec(r.refit.ps.net.layer_2.bias))
+    nseq = h * size(seq_index, 2)
+    size(Wl) == (NQ, nseq + NQ) || error("linear run: the weight is $(size(Wl)), expected $((NQ, nseq + NQ))")
+    M = zeros(NQ, nin)
+    for t in 1:h, c in 1:size(seq_index, 2)
+        M[:, seq_index[t, c]] .+= Wl[:, t + (c - 1) * h]
+    end
+    for i in 1:NQ
+        M[:, i] .+= Wl[:, nseq + i]
+    end
+    znet = (; layer_1 = (; layer_1 = (; layer_1 = (; weight = zeros(K, size(seq_index, 2), C), bias = zeros(C)),
+                                         layer_2 = (; weight = zeros(K, C, C), bias = zeros(C)), layer_3 = (;)),
+                         layer_2 = (;)),
+            layer_2 = (; weight = zeros(D, RF.n_cell_input(spec)), bias = zeros(D)),
+            layer_3 = (; weight = zeros(D, D), bias = zeros(D)),
+            layer_4 = (; weight = zeros(NQ, D), bias = bl))
+    @printf("linear run: |M| max %.3g target sd per input (|Ws| max %.3g), b %s\n", maximum(abs, M), maximum(abs, Ws), fmt(bl))
+    Ws = Ws .+ M
+end
+w = RF.cnn_weights(XARCH === :linear ? znet : r.refit.ps.net, spec; seq_index, q_index = 1:NQ, bd, LR, Ws, T = XT)
 const XCENTRE = XGEN && get(P, "centre", false) === true   # step5_reach_k1a: the network centred on ε (GEN_CENTRE)
 XCENTRE && (w = RF.with_centred(w); RF.check_shapes(w, spec))
 if !isempty(XMEAN)                                  # step 5 B: the step-4 closure's network, frozen
@@ -272,7 +300,7 @@ RF.save_stochlstm(file, spec, w, sc; run = XRUN, noise = XNOISE, provenance = pr
                   loss = P["loss"], train_steps = (400, 4000), made = string(now()),
                   skip = isempty(XSKIP) ? "none" : XSKIP, precision = string(XT), innoise = string(XINN),
                   meannet = isempty(XMEAN) ? "none" : XMEAN, netskip = isempty(XNETSKIP) ? "none" : XNETSKIP,
-                  hist_noise = string(get(P, "hist_noise", :recorded)), centred = XCENTRE)
+                  hist_noise = string(get(P, "hist_noise", :recorded)), centred = XCENTRE, arch = string(XARCH))
 @printf("wrote %s\n", file)
 
 # the translation check

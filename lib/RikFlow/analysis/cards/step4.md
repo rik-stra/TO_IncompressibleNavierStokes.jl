@@ -106,7 +106,7 @@ From `exp_square_HIT/` on Snellius, at a commit holding `src/ts_lstm.jl`'s CNN s
    D6_MODEL=$PWD/output/TO_LSTM/step3/closures/<name>/StochLSTM_seed1.jld2 sbatch batch_scripts/run_d6_packed.sh`; long
    runs `RIKFLOW_M4_MODEL_DIR=$PWD/output/TO_LSTM/step3/closures/<name> sbatch -t 00:30:00 batch_scripts/run_online.sh lstm
    2 <r>`, r = 1...5.
-- Cost ≈ 4 x 775 SBU + training hindcasts ~150 + smoke ~10 ≈ 3,250 SBU; storage ≈ 6.4 GB (home ~78 % of 200 GiB).
+- Storage ≈ 6.4 GB (home ~78 % of 200 GiB).
 
 ## Post hoc
 
@@ -198,22 +198,21 @@ From `exp_square_HIT/` on Snellius, at a commit holding `src/ts_lstm.jl`'s CNN s
   out: the 7-round fixed-Σ RMSE loop on LinReg7 (`skipnt_LinReg7_rmse_wd0.3_r7`, not in the rule). The rule, fixed
   before any rerun number: keep the coupled k1/k2 if (i) the seed-mean summed RMSE 10-100 TU, clean and on own draws,
   is within 0.02 of the old, and (ii) the mean old-to-new map distance per seed (step4_converge.jl's unit) is below
-  the old seed-to-seed distance in every band; else recouple (≈ 3 240 SBU) on Rik's word. Scratch
+  the old seed-to-seed distance in every band; else recouple k1a/b and k2a/b on Rik's word. Scratch
   `s4_z0_compare.jl` (self-test old vs old: RMSE 1.403 / 1.469, distance 0; old seed-to-seed k1 0.059 / 0.033 /
   0.043, k2 0.096 / 0.080 / 0.192). Then a SCORE pass for the own draws (`net_loss_skipnoise.jl`).
   SCORE pass (Rik: "Yes, both"): job 29130298, `afterok` on the five fits, script `$HOME/tmp_jobs/score_z0.sh` on
   Snellius (outside the repo), logs `step3/skip*z0_*_score.log`, scores `step3/innoise_scores/skip*z0_*.jld2`; k1 and
   k2 families at every wd, the others at the old closure's wd.
   **Scored, 2026-11-11: KEEP** (hand-over `step4_zeroinit_results.md`). All six jobs COMPLETED (fits 17-29 min,
-  SCORE 1:46; ≈ 250 SBU); copied to the laptop, 923 files, sha256 equal. Protocol wd unchanged (k1 1, k2 0.3). k1:
+  SCORE 1:46); copied to the laptop, 923 files, sha256 equal. Protocol wd unchanged (k1 1, k2 0.3). k1:
   RMSE recorded 1.403 → 1.405, own draws 1.587 → 1.587, CRPS 0.886 → 0.887; map old → new 0.045 / 0.026 / 0.041
   against the old seed spread 0.059 / 0.033 / 0.043. k2: 1.469 → 1.470, 1.645 → 1.646, 0.918 → 0.918; 0.055 / 0.048 /
   0.107 against 0.096 / 0.080 / 0.192. Learned sds within 0.02. The update-0 rows are now the skip exactly (λ = 0 + CNN
   CRPS / RMSE 1.181, step 2b + CNN likelihood / RMSE 1.425). Moved more, not coupled: λ = 1 + CNN noise likelihood head
   1.528 → 1.541 (map outside the seed spread in [16,32]). The coupled step-4 results stand; the paper discloses the
   offset in one sentence.
-- **2026-11-11, not run (Rik: "No, leave it"):** the CNN trained with its noise on a frozen clean LinReg1 (offline
-  ≈ 40 SBU). Clean LinReg1 + CNN is LinReg1 offline (update 0, or 1.185 against 1.181), so it was never coupled; the
+- **2026-11-11, not run (Rik: "No, leave it"):** the CNN trained with its noise on a frozen clean LinReg1 (offline). Clean LinReg1 + CNN is LinReg1 offline (update 0, or 1.185 against 1.181), so it was never coupled; the
   noise-trained λ = 0 cell freezes LinReg1_nt instead (k1, Rik 2026-11-03: "LinReg1_nt skip").
 
 ## k1a noise-level test (opened 2026-11-13, before any run; Rik: "run the k1a noise test")
@@ -227,7 +226,7 @@ its generator noise (its correlation, its small state-dependent part)?
   uclip, every other weight identical, mean bit-identical on 20 random windows, Σ ratio f² to 4e-16):
   `closures/LinReg1_nt_CNN_crps_nt_headcorr_sx1.08` sha256 310b7e4a…, `_sx0.92` 3c5dd90a…, `_sx1.00` f11122ee… (control).
 - Runs: long runs only, 5 replicas × 100 TU, `run_online.sh lstm 2 <r>` with k1a's replica seeds (index 2, deploy
-  seed 1), gpu_a100, ≈ 125 SBU per arm. Control: `_sx1.00` replica 1 (≈ 25 SBU), expected bit-identical to k1a's
+  seed 1), gpu_a100. Control: `_sx1.00` replica 1, expected bit-identical to k1a's
   replica 1; it shows the pairs are matched by code as well as by seed (the deploying code is now `d9c576dd`, k1a ran
   at `cd759ad3`).
 - **Rule (fixed now), ×1.08 against k1a** (D 0.32, b −3.3 %): **noise level is the lever** if D ≥ 0.6 or |b| ≥ 6 %
@@ -250,9 +249,9 @@ its generator noise (its correlation, its small state-dependent part)?
   scaling; then deleted). Translation checks 8.2e-7 / 8.8e-7 target sd; learned sds within 1 % of k1a's.
   `closures/LinReg1_nt_CNN_crps_nt_headcorr_fs2` (StochLSTM_seed2, sha256 d160a0b2…), `_fs3` (seed3, f2b5070f…),
   sha256 equal on Snellius. Long runs `RIKFLOW_DEPLOY_SEED=<s>`, the same replica seeds as k1a: fs2 29218178-82, fs3
-  29218189, 90, 91, 92, 99 (≈ 250 SBU). Read with the same measures; no rule fixed beyond reporting D, b and the KS
+  29218189, 90, 91, 92, 99. Read with the same measures; no rule fixed beyond reporting D, b and the KS
   split against k1a's 0.32 / −3.3 % and the ×1.08 arm.
-- **Scored 2026-11-13** (all 21 COMPLETED, 10.5-11.5 min each, ≈ 300 SBU; copied to the laptop, sha256 equal; hand-over
+- **Scored 2026-11-13** (all 21 COMPLETED, 10.5-11.5 min each; copied to the laptop, sha256 equal; hand-over
   `k1a_noise_test.md`). Control ×1.00 replica 1 = k1a's replica 1 bit for bit (q, dQ, 40 001 steps): paired in code
   and seed. D / range / b / CRPS_100 / e_100 / SS / guard: k1a 0.32 / 0.17-0.51 / −3.3 / 0.369 / 0.655 / 1.12 / 3
   steps; **×1.08 0.32 / 0.27-0.38 / −2.6 / 0.368 / 0.645 / 1.17 / 0**; ×0.92 0.38 / 0.31-0.58 / −3.8 / 0.355 / 0.634 /
@@ -310,3 +309,39 @@ the reference's 5 % quantile / middle 90 % / above 95 %, as the review's `tail_b
   bin as the review's §1A).
 - **Prediction:** no gain: a linear map cannot push only at the extremes. **Rule:** D ≤ 0.45 → the recipe alone gives
   the gain; D ≥ 0.6 → the network is needed; graded in between.
+- **Test 2 submitted 2026-11-13** (Rik: "Yes, all of it"): commit `565fc3b2` (the gate, V103, the two tools, this card;
+  the step-5 session's `is_centred` hunks left out), pushed; Snellius pulled (fast-forward). Closures copied, sha256
+  equal. `RIKFLOW_M4_MODEL_DIR=<closure> sbatch -t 00:30:00 run_online.sh lstm 2 <r>`, gpu_a100: extremes-only `_gext`
+  29227035-39, bulk-only `_gbulk` 29227041-45. Snellius home 89.7 % before (+≈ 2.9 GB). Online check planned: `_gbulk`
+  replica r must equal k1a's replica r bit for bit up to the first step a QoI's level leaves 5-95 %.
+- **Test 2 scored 2026-11-13** (all 10 COMPLETED, ~11 min each; scored on Snellius, Rik: "Score on Snellius", job
+  29227609, logs `$HOME/tmp_jobs/score_mech/t2_*.log`; hand-over `mechanism_tests_step4.md`). Online check PASS:
+  `_gbulk` = k1a bit for bit up to the first out-of-band step (171-1917), `_gext` leaves k1a at step 102. D / range /
+  b / CRPS_100 / e_100 / SS / guard: **bulk-only 0.34 / 0.21-0.48 / −2.9 / 0.361 / 0.637 / 1.12 / 1 step**;
+  **extremes-only 0.62 / 0.42-0.88 / −4.2 / 0.389 / 0.676 / 1.30 / 47**; k1a 0.32 / 0.17-0.51 / −3.3 / 0.369 / 0.655 /
+  1.12 / 3. KS raw / mean / mean+sd: bulk 0.34 / 0.15 / 0.16, ext 0.62 / 0.34 / 0.12, k1a 0.32 / 0.19 / 0.20. Tail
+  split of b (low / mid / high): bulk −1.3 / −1.0 / −0.6, ext −3.6 / −0.9 / +0.4, k1a −1.7 / −0.8 / −0.9, nt −3.7 /
+  −1.8 / +0.4. Collapses / peaks per 100 TU: bulk 5.8 / 5.0, ext 11.6 / 8.0, k1a 6.4 / 2.6, nt 12.4 / 9.4, reference
+  4.0 / 8.0. **Rule: bulk-only ≈ k1a; extremes-only ≈ nt on D but |b| 4.2 % < 4.5 % → "reported as it falls"; in
+  substance the BULK carries the gain. The prediction (the extremes carry it) is refuted.** The network prevents
+  excursions; at the extremes it mainly over-damps the highs (the cause of k1's cut high tail and left skew).
+- **Test 1 built and offline** (laptop / desktop, 2026-11-13): fit-tool option `RIKFLOW_CNN_ARCH = linear` (uncommitted),
+  21 fits on the desktop (clean copy of `565fc3b2` + the option, Nov-6 training Manifest, Lux 1.31.4; 5 min); protocol
+  wd 0.03 (seed-mean val 3.9307; 0.01 / 0 tie at 3.9308 / 3.9310; k1's CNN 3.8960). Export with a linear branch
+  (uncommitted): the map folded into the skip, `Ws' = Ws + M`, network at zero; translation check 5.0e-7 target sd;
+  `closures/LinReg1_nt_LIN_crps_nt_headcorr`. Offline (seeds 1-3): rms change from the skip 0.07 / 0.10 / 0.055 sd(dQ)
+  in Z06 / E06 / Z715 (k1 0.07 / 0.08 / 0.06), Z715 residual 0.90 of the skip's (k1 0.89-0.91), mean change ≈ 0; by
+  level the same sign pattern as k1 at about half the size. Coupled: not yet run.
+- **Test 1 submitted 2026-11-13** (Rik: "Yes, run test 1"): closure `closures/LinReg1_nt_LIN_crps_nt_headcorr` copied
+  to Snellius (sha256 d9663d6b… equal; deploying code `6bf53ed8`, which deploys a plain step-4 closure as before).
+  `RIKFLOW_M4_MODEL_DIR=<closure> sbatch -t 00:30:00 run_online.sh lstm 2 <r>`, gpu_a100, k1a's replica seeds: jobs
+  29227860, 61, 64, 66, 68; scoring 29227870 (`afterok`, `$HOME/tmp_jobs/score_mech/score_t1.sh`, logs `t1_*.log`).
+- **Test 1 scored 2026-11-13** (all 5 COMPLETED, ~11 min each; scored on Snellius, job 29227870, logs
+  `$HOME/tmp_jobs/score_mech/t1_*.log`). Linear recipe: D 0.66 (single runs 0.52-0.88), b −4.3 %, CRPS_100 0.402, e_100
+  0.719, SS 1.15, guard 55 steps; KS raw / mean / mean+sd 0.66 / 0.30 / 0.10; sd / ref 1.05-1.29; tail split of b
+  −3.1 / −1.8 / +0.6; collapses / peaks per 100 TU 9.4 / 11.6 (k1a 6.4 / 2.6, nt 12.4 / 9.4, reference 4.0 / 8.0).
+  **Rule: D ≥ 0.6 → the network is needed** (as predicted, though the offline map moved as far from the skip as
+  k1's). The linear recipe sits near LinReg1_nt (D 0.76, b −5.1 %), with a worse CRPS_100 / e_100 (0.402 / 0.719
+  against nt's 0.380 / 0.679), nt's width and its low-tail share. **Tests 1 and 2 together:** the long-run gain needs
+  the network's nonlinear, state-dependent action in the BULK of the levels; neither the recipe alone (a linear map
+  trained the same way) nor the network's action at the extremes gives it.

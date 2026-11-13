@@ -123,6 +123,12 @@ CINPUT === :rel && envc("SEQ", "lags") != "lags" && error("INPUT = rel is define
 # where tanh saturates). Lux's default (Glorot) initialisation either way.
 const CACT = Symbol(envc("ACT", "tanh"))
 CACT in (:tanh, :relu) || error("RIKFLOW_CNN_ACT must be tanh or relu; got $CACT")
+# RIKFLOW_CNN_ARCH = cnn (default) | linear (2026-11-13, step-4 mechanism test 1, card analysis/cards/step4.md): the
+# same inputs (the lag sequence, flattened, and q^{n*}) into ONE dense layer, no activation -- a linear map trained
+# with the same loss, head, input noise and weight-decay protocol as the CNN. With SKIP its output starts at zero
+# (OUTINIT, `skip_start!`), so it starts at the LinReg as the CNN does. K, D, ACT and C are then not used.
+const CARCH = Symbol(envc("ARCH", "cnn"))
+CARCH in (:cnn, :linear) || error("RIKFLOW_CNN_ARCH must be cnn or linear; got $CARCH")
 const ACTF = CACT === :relu ? relu : tanh
 # RIKFLOW_CNN_INIT = glorot (default, Lux's) | he: Kaiming-normal weights (gain sqrt 2) for both
 # convolutions and the two hidden dense layers, the usual initialisation for relu (Rik, 2026-10-22: "please
@@ -143,8 +149,9 @@ CSKIPB in (:zero, :lux) || error("RIKFLOW_CNN_SKIPBIAS must be zero or lux; got 
 "With SKIP (and SKIPBIAS = zero), zero the output layer's bias (`layer_4` of `mkmodel`'s chain): the fit starts at the LinReg."
 function skip_start!(net)
     (isempty(SKIP) || CSKIPB === :lux) && return net
-    all(iszero, net.layer_4.weight) || error("skip_start!: layer_4 is not the zero-initialised output layer")
-    fill!(net.layer_4.bias, 0)
+    out = CARCH === :linear ? net.layer_2 : net.layer_4            # the output layer of `mkmodel`'s chain
+    all(iszero, out.weight) || error("skip_start!: the output layer is not the zero-initialised one")
+    fill!(out.bias, 0)
     return net
 end
 # RIKFLOW_CNN_HEAD = identity (default: the head starts at Sigma = I, the plain likelihood; Rik,
@@ -194,6 +201,10 @@ function lagtensor(Z)
 end
 
 function mkmodel(C)
+    if CARCH === :linear                                    # mechanism test 1: the same inputs, one linear layer
+        CSEQ === :full && return Chain(FlattenLayer(), Dense(NSTEP * NCH => nq; init_weight = OUTINIT))
+        return Chain(Parallel(vcat, FlattenLayer(), NoOpLayer()), Dense(NSTEP * NCH + nq => nq; init_weight = OUTINIT))
+    end
     conv = Chain(Conv((K,), NCH => C, ACTF; init_weight = WINIT), Conv((K,), C => C, ACTF; init_weight = WINIT),
                  FlattenLayer())
     nflat = (NSTEP - 2(K - 1)) * C
@@ -1390,13 +1401,13 @@ end
 out_dir = joinpath(TO_folder, COUT)
 mkpath(out_dir)
 jldsave(joinpath(out_dir, "fits.jld2"); res, ls_val, ls_sse, ls_ho, ls_crps = LS_CRPS, settings = CST, K, D, feat = FEAT, cfg,
-        loss = CLOSS, input = CINPUT, seq = CSEQ, act = CACT, innoise = CINN, innoise_sigma = CINN_SRC)
+        loss = CLOSS, input = CINPUT, seq = CSEQ, act = CACT, innoise = CINN, innoise_sigma = CINN_SRC, arch = CARCH)
 if CREFIT
     # least squares on the same regressor and all of 1-10 TU (at h = 5: LinReg1), in the same raw units
     Cls10 = Float64.(dat.Xc)' \ Float64.(dat.Yc)'
     jldsave(joinpath(out_dir, "pred.jld2"); cols, pred1, pred3, predls = rawq(Cls10' * Xr64), seeds = CSEEDS,
             wd = only(CWDS), n_channels = only(CHS), loss = CLOSS, head = CHEAD, h = cfg.h, K, D, feat = FEAT,
-            input = CINPUT, seq = CSEQ, act = CACT, scaling,
+            input = CINPUT, seq = CSEQ, act = CACT, scaling, arch = CARCH,
             # INNOISE: the Σ each seed's network deploys (standardised target units; `run_sigma` and the export
             # read it) and the Σ it was trained with; INNOISE = head: both the refitted head's, and S_noisy the residual
             # under it
