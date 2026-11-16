@@ -129,6 +129,16 @@ CACT in (:tanh, :relu) || error("RIKFLOW_CNN_ACT must be tanh or relu; got $CACT
 # (OUTINIT, `skip_start!`), so it starts at the LinReg as the CNN does. K, D, ACT and C are then not used.
 const CARCH = Symbol(envc("ARCH", "cnn"))
 CARCH in (:cnn, :linear) || error("RIKFLOW_CNN_ARCH must be cnn or linear; got $CARCH")
+# RIKFLOW_CNN_BLOCK_K = k, RIKFLOW_CNN_BLOCK_LAMBDA = λ (2026-11-13, card analysis/cards/step4.md, "windowed bias
+# penalty"): each update adds λ Σ_QoI (mean over ONE block of k consecutive rows of (ŷ − y))² to the batch loss, in the
+# standardised target, so that a small systematic push of the mean, which a one-step score weighs as δ² against σ²,
+# is weighed against ≈ σ²/k. The block (its start, and with INNOISE its own window noise, independent per row) comes
+# from its own stream: with k = 0 or λ = 0 the fit is the old one bit for bit. The refit uses the same loss; early
+# stopping and the weight-decay choice stay on the validation loss without the penalty.
+const CBK = parse(Int, envc("BLOCK_K", "0"))
+const CBL = parse(Float64, envc("BLOCK_LAMBDA", "0"))
+const CBLOCK = CBK > 0 && CBL > 0
+CBLOCK && CLOSS === :crps_gen && error("RIKFLOW_CNN_BLOCK_* is for the mean fits, not the step-5 generator")
 const ACTF = CACT === :relu ? relu : tanh
 # RIKFLOW_CNN_INIT = glorot (default, Lux's) | he: Kaiming-normal weights (gain sqrt 2) for both
 # convolutions and the two hidden dense layers, the usual initialisation for relu (Rik, 2026-10-22: "please
@@ -511,6 +521,21 @@ if !isempty(CSCORE)
     exit()
 end
 
+"""
+BLOCK (RIKFLOW_CNN_BLOCK_K / _LAMBDA): one block of CBK consecutive rows (of the first `nrows`) drawn from `brng`,
+clean (INNOISE = none) or with its own window noise of the current head / fixed Σ (`Linj`, as the batches), the
+target minus the skip's response to that noise (SKIP). Returns the model's inputs and target for the block.
+"""
+function block_batch(brng, p, Linj, Ad, Qd, Yd, Xs, Ys, nrows)
+    s = rand(brng, 1:(nrows - CBK + 1))
+    cb = s:(s + CBK - 1)
+    CINN === :none && return (Ad[:, :, cb], Qd[:, cb], Yd[:, cb])
+    eb = draw_window_eta(brng, inj_factor(p, Linj), CBK)
+    Ab, Qb = DEVF.(noisy_tensor(Xs[:, cb], eb))
+    Yb = SKIPK === nothing ? Yd[:, cb] : DEVF(T.(Ys[:, cb] .- skip_dy(window_noise(eb))))
+    return (Ab, Qb, Yb)
+end
+
 function fit_cnn(C, lr, wd, seed)
     rng = Xoshiro(seed)
     model = mkmodel(C)
@@ -540,6 +565,10 @@ function fit_cnn(C, lr, wd, seed)
     # SKIP under noise: the target minus the skip's response to the same window noise
     val_y(p) = CINN === :none || SKIPK === nothing ? Yva_d : DEVF(T.(Yva .- skip_dy(window_noise(val_eta(p)))))
     vloss(p) = Float64(loss(p, val_in(p)..., val_y(p)))
+    # BLOCK: one block of CBK consecutive fit rows per update, from its own stream (start and window noise)
+    brng = Xoshiro(seed + 4243)
+    bpen(p, A, Q, Y) = T(CBL) * sum(abs2, sum(out(p, A, Q) .- Y; dims = 2) ./ size(Y, 2))
+    bblock(p) = block_batch(brng, p, Linj, Atr_d, Qtr_d, Ytr_d, Xc, Ytr, ntr)
     best = (; val = vloss(ps), ps = deepcopy(ps), update = 0)
     # fit: 0.5 SSE on the clean fit rows at each validation, the training curve next to the validation one
     hist = (; update = Int[], val = Float64[], lr = Float64[], fit = Float64[])
@@ -550,13 +579,23 @@ function fit_cnn(C, lr, wd, seed)
         for k in 1:nb
             c = idxs[((k - 1) * CST.batch + 1):(k * CST.batch)]
             g = if CINN === :none
-                Zygote.gradient(p -> loss(p, Atr_d[:, :, c], Qtr_d[:, c], Ytr_d[:, c]), ps)[1]
+                if CBLOCK
+                    bb = bblock(ps)
+                    Zygote.gradient(p -> loss(p, Atr_d[:, :, c], Qtr_d[:, c], Ytr_d[:, c]) + bpen(p, bb...), ps)[1]
+                else
+                    Zygote.gradient(p -> loss(p, Atr_d[:, :, c], Qtr_d[:, c], Ytr_d[:, c]), ps)[1]
+                end
             else
                 # the noisy batch is built before the gradient: a constant to it (stop-gradient for INNOISE = head)
                 eb = draw_window_eta(nrng, inj_factor(ps, Linj), length(c))
                 Ab, Qb = DEVF.(noisy_tensor(Xc[:, c], eb))
                 Yb = SKIPK === nothing ? Ytr_d[:, c] : DEVF(T.(Ytr[:, c] .- skip_dy(window_noise(eb))))
-                Zygote.gradient(p -> loss(p, Ab, Qb, Yb), ps)[1]
+                if CBLOCK
+                    bb = bblock(ps)
+                    Zygote.gradient(p -> loss(p, Ab, Qb, Yb) + bpen(p, bb...), ps)[1]
+                else
+                    Zygote.gradient(p -> loss(p, Ab, Qb, Yb), ps)[1]
+                end
             end
             opt, ps = Optimisers.update(opt, ps, g)
             upd += 1
@@ -656,6 +695,10 @@ function refit_cnn(C, lr, wd, seed, hist, nupd; Linj = nothing)
     lr_at(u) = T(hist.lr[searchsortedfirst(hist.update, u)])
     N = size(Yall_d, 2)
     nb = fld(N, CST.batch)
+    # BLOCK: as fit_cnn, blocks of consecutive rows of all 1-10 TU (record order), their own stream
+    brng = Xoshiro(seed + 4243)
+    bpen(p, A, Q, Y) = T(CBL) * sum(abs2, sum(out(p, A, Q) .- Y; dims = 2) ./ size(Y, 2))
+    bblock(p) = block_batch(brng, p, Linj, Aall_d, Qall_d, Yall_d, Xc, Float64.(dat.Yc), N)
     upd, cur = 0, T(lr)
     while upd < nupd
         idxs = shuffle(rng, 1:N)
@@ -665,12 +708,22 @@ function refit_cnn(C, lr, wd, seed, hist, nupd; Linj = nothing)
             l == cur || (Optimisers.adjust!(opt, l); cur = l)
             c = idxs[((k - 1) * CST.batch + 1):(k * CST.batch)]
             g = if CINN === :none
-                Zygote.gradient(p -> loss(p, Aall_d[:, :, c], Qall_d[:, c], Yall_d[:, c]), ps)[1]
+                if CBLOCK
+                    bb = bblock(ps)
+                    Zygote.gradient(p -> loss(p, Aall_d[:, :, c], Qall_d[:, c], Yall_d[:, c]) + bpen(p, bb...), ps)[1]
+                else
+                    Zygote.gradient(p -> loss(p, Aall_d[:, :, c], Qall_d[:, c], Yall_d[:, c]), ps)[1]
+                end
             else
                 eb = draw_window_eta(nrng, inj_factor(ps, Linj), length(c))
                 Ab, Qb = DEVF.(noisy_tensor(Xc[:, c], eb))
                 Yb = SKIPK === nothing ? Yall_d[:, c] : DEVF(T.(Float64.(dat.Yc[:, c]) .- skip_dy(window_noise(eb))))
-                Zygote.gradient(p -> loss(p, Ab, Qb, Yb), ps)[1]
+                if CBLOCK
+                    bb = bblock(ps)
+                    Zygote.gradient(p -> loss(p, Ab, Qb, Yb) + bpen(p, bb...), ps)[1]
+                else
+                    Zygote.gradient(p -> loss(p, Ab, Qb, Yb), ps)[1]
+                end
             end
             opt, ps = Optimisers.update(opt, ps, g)
             upd += 1
@@ -1401,13 +1454,14 @@ end
 out_dir = joinpath(TO_folder, COUT)
 mkpath(out_dir)
 jldsave(joinpath(out_dir, "fits.jld2"); res, ls_val, ls_sse, ls_ho, ls_crps = LS_CRPS, settings = CST, K, D, feat = FEAT, cfg,
-        loss = CLOSS, input = CINPUT, seq = CSEQ, act = CACT, innoise = CINN, innoise_sigma = CINN_SRC, arch = CARCH)
+        loss = CLOSS, input = CINPUT, seq = CSEQ, act = CACT, innoise = CINN, innoise_sigma = CINN_SRC, arch = CARCH,
+        block_k = CBK, block_lambda = CBL)
 if CREFIT
     # least squares on the same regressor and all of 1-10 TU (at h = 5: LinReg1), in the same raw units
     Cls10 = Float64.(dat.Xc)' \ Float64.(dat.Yc)'
     jldsave(joinpath(out_dir, "pred.jld2"); cols, pred1, pred3, predls = rawq(Cls10' * Xr64), seeds = CSEEDS,
             wd = only(CWDS), n_channels = only(CHS), loss = CLOSS, head = CHEAD, h = cfg.h, K, D, feat = FEAT,
-            input = CINPUT, seq = CSEQ, act = CACT, scaling, arch = CARCH,
+            input = CINPUT, seq = CSEQ, act = CACT, scaling, arch = CARCH, block_k = CBK, block_lambda = CBL,
             # INNOISE: the Σ each seed's network deploys (standardised target units; `run_sigma` and the export
             # read it) and the Σ it was trained with; INNOISE = head: both the refitted head's, and S_noisy the residual
             # under it

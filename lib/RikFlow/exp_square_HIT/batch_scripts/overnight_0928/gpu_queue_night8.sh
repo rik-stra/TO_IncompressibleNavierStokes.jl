@@ -3,7 +3,7 @@
 # (§13g), so the decisive test is M = 10 on all 46 selection ICs for LinReg1 and the splice: members
 # 1-5 are hard links to the M = 5 runs (same seeds), run_d6.jl skips existing members, so only 6-10 run.
 R=/export/scratch2/rik/time_series_TO/.claude/worktrees/overnight/lib/RikFlow
-L=/ufs/rik/.claude/jobs/5801b24a/tmp/logs
+L=${OVERNIGHT_LOGS:-$HOME/overnight_logs}
 cd "$R/exp_square_HIT" || exit 1
 export TMPDIR=/export/scratch2/rik/tmp JULIA_CUDA_SOFT_MEMORY_LIMIT=4GiB
 while pgrep -f "tools/run_d6.jl" > /dev/null; do sleep 60; done

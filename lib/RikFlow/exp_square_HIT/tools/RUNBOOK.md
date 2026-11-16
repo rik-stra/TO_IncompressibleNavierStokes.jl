@@ -453,7 +453,7 @@ hand-edit the CSV, and never name an output directory by hand.
 ### What to copy to Snellius (from `lib/RikFlow` on the workstation)
 
 ```bash
-# $SNEL = login node, $REPO = the fork root there (/gpfs/home6/rhoekstra/time_series_INS per the fits' provenance)
+# $SNEL = login node, $REPO = the fork root there ($HOME/time_series_INS per the fits' provenance)
 D=$REPO/lib/RikFlow/exp_square_HIT/output
 # code: Rik commits and pushes; on Snellius, `git pull` (spec.toml, fits.csv, the scripts, tools/p4grid_*)
 ssh $SNEL "mkdir -p $D/TO_LSTM $D/d6_ics $REPO/lib/RikFlow/analysis/data"

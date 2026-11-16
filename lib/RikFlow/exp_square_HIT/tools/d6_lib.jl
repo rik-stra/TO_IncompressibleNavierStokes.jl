@@ -14,6 +14,7 @@
 
 using Random
 using JLD2
+using LinearAlgebra: cholesky, Symmetric     # hist_noise_eta
 
 "The closures `run_d6.jl` can deploy."
 const D6_CLOSURES = (:lrs, :ddn, :lstm)
@@ -226,4 +227,46 @@ function check_out_dir(od::AbstractString, identity)
         return nothing               # one file suffices: the directory was checked when it was written
     end
     return nothing
+end
+
+# --------------------------------------------------------------------------------------------
+# Noise on the initial history (2026-11-11, card analysis/cards/histnoise.md): at the end of the
+# replay each LinReg member's history window gets independent draws N(0, Σ), as in training
+# (paper Eq. window noise); `LinReg`'s `hist_eta` puts them there, never on the LES state.
+# --------------------------------------------------------------------------------------------
+
+"""
+    hist_noise_mode() -> "off" | "on" | "zero"
+
+`D6_HIST_NOISE`: `off` (default, the clean start), `on` (draws N(0, Σ) on the initial history) or
+`zero` (the same code path with Σ = 0, which must reproduce the clean run bit for bit).
+"""
+function hist_noise_mode()
+    s = lowercase(strip(get(ENV, "D6_HIST_NOISE", "off")))
+    s in ("off", "on", "zero") || error("D6_HIST_NOISE must be off, on or zero; got $(repr(s))")
+    return String(s)
+end
+
+"""
+    hist_noise_seed(seed) -> UInt64
+
+The seed of a member's history draws, from its own model seed: a separate stream, so the closure's
+`Xoshiro(seed)` is not consumed and the member keeps its clean partner's draws step for step.
+"""
+hist_noise_seed(seed::Integer) = hash((:d6_hist_noise, UInt64(seed)))
+
+"""
+    hist_noise_eta(Sigma, osg, h, rng) -> nq × h
+
+Raw window draws η^{n-j} (column j, the newest first), η ~ N(0, D Σ D): `Sigma` the residual
+covariance in the scaled output units (the closure's `stoch_distr`, which is also its training Σ for
+the noise-trained closures), `osg` the output sds (D), exactly as training's `eta_from`
+(`tools/step3_innoise.jl`) with one window.
+"""
+function hist_noise_eta(Sigma::AbstractMatrix, osg::AbstractVector, h::Integer, rng)
+    nq = length(osg)
+    size(Sigma) == (nq, nq) || error("hist_noise_eta: Sigma is $(size(Sigma)), osg has $nq entries")
+    S = Matrix{Float64}(Sigma)
+    L = Matrix(cholesky(Symmetric((S + S') / 2)).L)
+    return Float64.(osg) .* (L * randn(rng, nq, h))
 end

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Evaluate D6sel3_<V> (3 TU, 19 selection ICs, M = 10) against the full-D6 LinReg1 and LinReg7 on the same ICs/seeds.
 R=/export/scratch2/rik/time_series_TO/.claude/worktrees/overnight/lib/RikFlow
-L=/ufs/rik/.claude/jobs/5801b24a/tmp/logs
+L=${OVERNIGHT_LOGS:-$HOME/overnight_logs}
 V=${1:-LinReg7_ar2}
 O=$R/analysis/output
 cd "$R" || exit 1

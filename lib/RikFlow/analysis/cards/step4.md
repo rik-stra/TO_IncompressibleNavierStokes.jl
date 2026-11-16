@@ -345,3 +345,47 @@ the reference's 5 % quantile / middle 90 % / above 95 %, as the review's `tail_b
   against nt's 0.380 / 0.679), nt's width and its low-tail share. **Tests 1 and 2 together:** the long-run gain needs
   the network's nonlinear, state-dependent action in the BULK of the levels; neither the recipe alone (a linear map
   trained the same way) nor the network's action at the extremes gives it.
+
+## k1 with a windowed bias penalty (opened 2026-11-13, before any run; Rik: "Loss: CRPS + λ · (mean residual over a
+window of k consecutive steps)²"; hand-over `windowed_loss_k1.md`)
+
+Why: tests 1-2 (and step 5's test 4) show the long-run mean responds to tiny systematic per-step pushes (≈ 0.05 ‰/step
+moves b by a point), which a one-step score weighs as δ² against σ²; over a block of k consecutive steps the push adds
+up while the noise averages down, so the squared block-mean residual weighs δ² against ≈ σ²/k_eff.
+- **Recipe:** k1's exactly (LinReg1_nt skip, CNN, CRPS + learned diagonal head, INNOISE = head from lrs:LinReg1_nt, the
+  zero-start fix), plus `λ · Σ_QoI (mean over one block of k consecutive fit rows of (ŷ − y))²` per update, in the
+  standardised target (target sd units). The CRPS batch is unchanged; the block (its start and its own window noise,
+  independent per row) comes from its own random stream, so λ = 0 is the old fit bit for bit. The refit on 1-10 TU uses
+  the same loss. Early stopping and the wd choice stay on the validation CRPS (the protocol).
+  Code: `cnn_mean_fit.jl` `RIKFLOW_CNN_BLOCK_K`, `RIKFLOW_CNN_BLOCK_LAMBDA` (uncommitted).
+- **Grid** (the desktop): k ∈ {50, 200} × λ ∈ {1, 10, 100} × wd ∈ {0.3, 1} × seeds 1-3, plus the λ = 0 control (wd 0.3,
+  1 × seeds 1-3; must equal `skipnthz0_LinReg1_nt_crps_wd*` bit for bit).
+- **Offline gate** (per (k, λ) at its protocol wd, seed means): (i) the block bias on the held-out record (10-100 TU,
+  non-overlapping blocks of k; and the overall mean residual) shrinks against the λ = 0 control, especially in E[0,6];
+  (ii) the signed push against k1a's mean on k1a's long-run states (bulk ≤ 75 % and low tail ≤ 5 % of the reference's
+  levels, ‰/step) moves towards zero or towards the sign that cancels k1a's −3.3 %; (iii) the response to own draws
+  within 1.02 × k1a's and the one-step CRPS (own draws) within 1 % of k1's. Also reported: the closed-loop predicted
+  bias at 0.5 TU (the step-4 review's kernel, `xband400.jl`).
+- **Caveat:** the penalty sees only pushes on the record's states; the reviews show pushes can grow off the record (the
+  coupled test checks that).
+- **Coupled** (only for the best gate-passing (k, λ), on Rik's OK): 5 long runs, k1a's replica seeds. **Rule:** b and D
+  both closer to the reference than k1a's (|b| < 3.3 %, D < 0.32) and collapses per 100 TU not above k1a's 6.4 →
+  improves; otherwise not.
+- **Expected:** the held-out block bias falls with λ at a small CRPS cost; whether the push on k1a's long-run states
+  follows is open (the bulk push that matters is ≈ 0.05 ‰/step, near the record's own block noise at k = 200).
+- **Grid result, 2026-11-13 (desktop, 12 min):** the λ = 0 control reproduces the zero-start k1 fits (wd 1 chosen,
+  seed-mean validation CRPS 3.8981, as `skipnthz0_LinReg1_nt_crps_wd1`). λ ≥ 10 (both k): every fit's best iterate is
+  update 0, the skip: with one block per update the block mean is mostly noise, and a large λ turns it into large
+  random pushes on the mean (validation CRPS 4.5-4.7 after 1k updates). λ = 1: k = 200 picks wd 0.3, validation 3.918
+  (+0.5 % against the control); k = 50 picks wd 0.3, 3.983 (+2.2 %). **Extension decided after seeing this (post hoc,
+  the gates unchanged):** λ ∈ {0.1, 0.3} × k ∈ {50, 200} × wd ∈ {0.3, 1} × seeds 1-3.
+- **Offline gate, scored 2026-11-16 (λ = 0.1 / 0.3 extension finished 2026-11-13, 24 fits, no failures; hand-over
+  `windowed_loss_k1.md`).** Protocol wd and seed-mean validation CRPS (control 3.898): (200, 0.1) wd 1 3.894; (200, 0.3)
+  wd 0.3 3.906; (200, 1) wd 0.3 3.918; (50, 0.1) wd 1 3.908; (50, 0.3) wd 0.3 3.915; (50, 1) wd 0.3 3.983. Seed means
+  at that wd: (i) E[0,6] mean residual on the held-out record (‰/step), control +0.074: (200, 0.3) +0.042, (200, 1)
+  +0.039, (50, 0.3) +0.056 (pass); λ = 0.1 +0.062-0.067. (iii) own-draws CRPS 0.886-0.890 against 0.887 (pass); response
+  / k1a's, max over QoIs 1.03 / 1.06 / 1.07 in Z06-E06 (fail, limit 1.02). (ii) push against k1a on k1a's long-run
+  states, E[0,6] bulk / low tail ‰/step: control −0.005 / +0.044; (200, 0.3) −0.028 / −0.160; (200, 1) −0.056 / −0.236;
+  (50, 0.3) +0.006 / −0.079 (low-tail sign negative for 8 of 9 seeds): **fail, the wrong direction** (anti-restoring at
+  the E[0,6] lows, B's failure mode). **No (k, λ) passes; per the rule above, no coupled run.** The penalty lowers the
+  record's bias and pushes the wrong way off the record (the caveat). Closed-loop kernel prediction not computed.

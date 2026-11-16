@@ -63,6 +63,10 @@ const PARTNER = Dict("LinReg7_ar2n" => "LinReg7", "LinReg7_ar1ls" => "LinReg7", 
                      "LinReg7_CNN_crps_nt_head" => "LinReg7_CNN_crps_nt_headcorr",
                      # q1, q2: trained with their own AR(2) (x power law) noise (analysis/cards/q1q2.md, added 2026-11-06)
                      "LinReg1_ntar2" => "LinReg1_nt_ar2nw", "LinReg1_ntar2_pl" => "LinReg1_ntar2",
+                     # LinReg1_nt with noise on its initial history (analysis/cards/histnoise.md, added 2026-11-11)
+                     "LinReg1_nt_hn" => "LinReg1_nt",
+                     # M1, k1a with an AR(2) on its own draws (analysis/cards/noise_memory_k1.md, added 2026-11-13)
+                     "LinReg1_nt_CNN_crps_nt_headcorr_ar2b" => "LinReg1_nt_CNN_crps_nt_headcorr",
                      # step 5: the stochastic skip network on LinReg1 (analysis/cards/step5.md, added 2026-11-06)
                      "LinReg1_CNN_gen" => "LinReg1",
                      # step 5 trained with its own noise (A2) on LinReg1_nt and LinReg7, and (B) on k1's frozen CNN mean
@@ -146,7 +150,7 @@ function spread_error(name, partner; truth = load_truth(), prefix = "D6train_")
         @printf("   lead %4d  spread %s | error %s | r %s %s | r %s %s\n", j, fmtq(ratio(:V, j:j)),
                 fmtq(ratio(:E, j:j)), name, fmtq(r(name, j); d = 2), partner, fmtq(r(partner, j); d = 2))
     end
-    for (wl, w) in (("<=0.5 TU", 1:200), ("0.5-1 TU", 201:400), ("1-3 TU", 401:1200))
+    for (wl, w) in (("<=0.5 TU", 1:200), ("0.5-1 TU", 201:400), ("1-3 TU", 401:1200), ("0.5-3 TU", 201:1200))
         @printf("   %-9s  spread %s | error %s\n", wl, fmtq(ratio(:V, w)), fmtq(ratio(:E, w)))
     end
 end

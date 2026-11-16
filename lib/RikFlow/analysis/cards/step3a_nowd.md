@@ -35,7 +35,7 @@ is a1. Reason, for the text: with weight decay the three networks are alike offl
 CRPS 0.677-0.682) and two are coupled; without it they differ, and the likelihood network overfits least (training
 window 1.092 against the linear mean model's 1.121, held out 1.376 against 1.912 / 2.063).
 
-Built 2026-11-04 on the desktop (`squamish`, code `c24e8bd2`; `src/`, the export and `lrs_scale_variant.jl` equal to
+Built 2026-11-04 on the desktop (code `c24e8bd2`; `src/`, the export and `lrs_scale_variant.jl` equal to
 the laptop's `334c6074` and to Snellius's `2287bdeb`; the laptop's training environment fails to load), from the laptop's
 `fitrows_*` dirs (md5 equal after copy). Build log: `TO_LSTM/step3/closures/export_nowd_build.log` (laptop copy). Residual mean / rms on 1-10 TU
 0.05 / 0.04 at most (w1, w2), 0.01 (w3); translation check max 9.1e-5 / 9.2e-5 / 1.1e-4 sd(dQ), rms 1.0e-5 (tolerance

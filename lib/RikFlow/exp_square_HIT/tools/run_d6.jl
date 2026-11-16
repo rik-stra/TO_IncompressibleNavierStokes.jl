@@ -38,6 +38,12 @@
 #                seed must equal the earlier file's, and the output records the first `dQ` column
 #                where the two runs differ (`pair_first_diff`, 0 = identical) -- the gate-off
 #                rerun's check that it reproduces the gated original up to the first firing.
+#   D6_HIST_NOISE off (default) | on | zero -- lrs only, white residual (2026-11-11, card
+#                analysis/cards/histnoise.md): at the end of the replay each member's history window
+#                gets independent draws N(0, Σ) as in training (`hist_noise_eta`, LinReg's `hist_eta`),
+#                from `hist_noise_seed(seed)`, a stream apart from the member's; the LES state is not
+#                touched. `zero` runs the same path with Σ = 0 and must reproduce the clean run. A
+#                directory never mixes settings (checked here); every file records `hist_noise`.
 #
 # 🔑 Gate-off rerun of the members that fired (handoff_gate_off_2026-10-13, Step 3):
 #   RIKFLOW_GATE=off D6_ONLY=<pairs> D6_PAIR_WITH=output/D6_LinReg1 \
@@ -444,6 +450,26 @@ function run_ic(ordinal::Integer; M::Integer = n_members(), force::Bool = false,
     run_id = (; closure = string(cl), model_name, block, nlead, ic_set = string(get(pkg, "set", "scored")))
     # Validation files are `d6_valid_*`, which neither this check nor the scorer's glob sees.
     validation || check_out_dir(od, run_id)
+
+    # 🔑 Noise on the initial history (D6_HIST_NOISE, header). Σ and D from the model file; LinReg itself
+    # refuses an AR or scaled residual. A directory holds one setting only (the identity does not carry it).
+    hn = hist_noise_mode()
+    hn_sigma, hn_osg = nothing, nothing
+    if hn != "off"
+        cl === :lrs || error("D6_HIST_NOISE=$hn is implemented for D6_CLOSURE=lrs only, not $cl")
+        validation && error("D6_HIST_NOISE=$hn is not for the validation IC")
+        hist_var == :q_star_q || error("D6_HIST_NOISE needs hist_var = :q_star_q, the model has $hist_var")
+        sd, scl = load(mdl, "stoch_distr", "scaling")
+        hn_sigma, hn_osg = Matrix{Float64}(RikFlow.Distributions.cov(sd)), vec(Float64.(Array(scl.out_scaling.sigma)))
+    end
+    if isdir(od)
+        for f in readdir(od)
+            occursin(r"^d6_online_ic\d+_m\d+\.jld2$", f) || continue
+            other = jldopen(g -> haskey(g, "hist_noise") ? string(g["hist_noise"]) : "off", joinpath(od, f))
+            other == hn || error("D6_OUT = $od holds $f with D6_HIST_NOISE = $other; this run is $hn")
+            break
+        end
+    end
     mkpath(od)
 
     @printf("D6 ordinal %d -> field k = %d, n_k = %d, t_k = %.2f TU\n", ordinal, k, n_k, t_k)
@@ -471,6 +497,9 @@ function run_ic(ordinal::Integer; M::Integer = n_members(), force::Bool = false,
     subset === nothing || @printf("  D6_ONLY: members %s of this IC\n",
                                 join(sort(collect(get(subset, k, Set{Int}()))), ","))
     pdir === nothing || println("  paired with ", pdir)
+    hn == "off" || @printf("  🔑 D6_HIST_NOISE = %s: %s on the %d-step history at the end of the replay (sd of the raw draws %s)\n",
+                           hn, hn == "on" ? "draws N(0, Σ)" : "zeros (Σ = 0)", hist_len,
+                           join((@sprintf("%.3g", hn_osg[i] * sqrt(hn_sigma[i, i])) for i in eachindex(hn_osg)), " "))
     if validation
         println("  🔑 VALIDATION run, not a scored one. This is R2's own online initial")
         println("     condition, so ou_advance = 0 -- the identity point of the replay -- and the")
@@ -524,7 +553,10 @@ function run_ic(ordinal::Integer; M::Integer = n_members(), force::Bool = false,
         elseif cl === :lrs
             q_hist = ArrayType{T}(zeros(T, nq, hist_len))
             hist_var == :q_star_q && (q_hist = cat(q_hist, q_hist, dims = 1))
-            RikFlow.LinReg(mdl, Xoshiro(seed), ArrayType;
+            # noise on the initial history (D6_HIST_NOISE): its own stream, so Xoshiro(seed) is untouched
+            hist_eta = hn == "on" ? hist_noise_eta(hn_sigma, hn_osg, hist_len, Xoshiro(hist_noise_seed(seed))) :
+                       hn == "zero" ? zeros(nq, hist_len) : nothing
+            RikFlow.LinReg(mdl, Xoshiro(seed), ArrayType; hist_eta,
                            q_hist, spinnup_data = ArrayType{T}(dQ_warm), gate)
         else
             # 🔑 Same `dQ_warm`, same member seed, same IC. The DDN replays the identical warm-up
@@ -606,6 +638,8 @@ function run_ic(ordinal::Integer; M::Integer = n_members(), force::Bool = false,
             pgc = gate_census(pair_dQ, nwarm)
             # a rerun at the original's own setting (gate on, the fallback pair) must be identical
             pexp = (gate == RikFlow.TURBULENCE_GATE || pgc.first_lead == 0) ? 0 : nwarm + pgc.first_lead
+            # with noise on the initial history the runs part at the first forecast step, and not before
+            hn == "on" && (pexp = nwarm + 1)
             pair_meta = (; paired_with = abspath(pdir), pair_first_diff = pfd, pair_expected = pexp,
                          pair_ok = pfd == pexp)
         end
@@ -632,6 +666,9 @@ function run_ic(ordinal::Integer; M::Integer = n_members(), force::Bool = false,
                 gate_threshold = cl === :ddn ? NaN : cl === :lrs ? gate : RikFlow.TURBULENCE_GATE,
                 gate_nfired = gc.nfired, gate_first_lead = gc.first_lead,
                 warm_identical, lstm_meta..., ar_meta..., pair_meta...,
+                # noise on the initial history (D6_HIST_NOISE; "off" for every run before 2026-11-11)
+                hist_noise = hn, hist_noise_seed = (cl === :lrs && hn == "on") ? hist_noise_seed(seed) : UInt64(0),
+                hist_eta = (cl === :lrs && hn != "off") ? sampler.hist_eta : zeros(0, 0),
                 # 🔑 `diverged` is the flag every consumer must branch on; `nstep` says where it
                 # stopped. A complete member carries `diverged = false` and `nstep = nt`, so the
                 # keys exist unconditionally and no reader needs a `haskey` fallback.

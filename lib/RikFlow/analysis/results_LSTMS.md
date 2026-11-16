@@ -3064,7 +3064,7 @@ histories 10, 15; channels 16, 32; no pooling). Against LinReg1 (h = 5): validat
   at wd 0.1 (h 10: k4 > k3 > k2), not at their best wd. So: **h 5, k2, 16 channels, wd 0.1** stays.
 - Full table, 50 seed-1 rows of h × k × channels × wd: `/export/scratch2/rik/tmp/step3_summary.txt`.
 - GPU (`RIKFLOW_CNN_DEVICE=gpu`, `cuDNN` in `training/Project.toml`): reproduces the CPU fit to the last
-  digit; per update ≈ CPU at batch 256, 8 × faster at full batch. 🔴 On squamish it gave CUDA launch failures,
+  digit; per update ≈ CPU at batch 256, 8 × faster at full batch. 🔴 On the desktop it gave CUDA launch failures,
   an illegal address and a corrupted host→device copy (indices arriving as zeros, with no other GPU user),
   and the machine crashed on 2026-10-23 ~09:58; the six lost fits were rerun on the CPU. Use the CPU there.
 
@@ -3966,3 +3966,102 @@ before the defect rule on Rik's word. Snellius @ `cd759ad3`, gpu_a100.
   −7.3 for the baselines), CRPS_100 0.369 / **0.333** / 0.375 / 0.379 (lowest before 0.360), e_100 0.655 / **0.581** /
   0.667 / 0.669 (LinReg1 0.649), ratio 1.12–1.27; guard ≤ 0.10 %. The network on the frozen linear mean model, trained
   with its noise, keeps the hindcast of step 2b and removes much of the long-run drift. One seed (the paper's rule).
+
+## 39. EMR offline gate: a two-level residual model with a QoI term on LinReg1_nt (2026-11-11, laptop; Rik: candidate (c))
+
+Card `analysis/cards/emr.md` (criteria fixed before the run; D-items); script `analysis/emr_offline.jl`
+(`--project=.`, 3.5 min); tests V99 (`test/test_emr.jl`, 74 pass). Spec: `meta_files/lit_own_draws_2026-11-11.md` §5.4
+(KCG 2015). No online closure was built.
+
+**Model** (scaled output units). Main level LinReg1_nt, unchanged. Hidden levels
+r_{m−1}^{n+1} − r_{m−1}^n = L_m [x^n; r0^n; …; r_{m−1}^n] + r_m^n, the last one white N(0, Q); x = the anomaly of the
+corrected level q^n. Partner: the same without x, which is exactly the least-squares VAR(p) of r0 (a full-matrix m2).
+r0 = the residual given the noisy history (white window draws, as m2), exact in the noise: every level's residual is a
+filter of [x; r0], so the level-by-level least squares are filter covariances of the record's lagged covariances plus
+the noise's expectation. Fit on 405–3999 (1–10 TU), judged on 4001–40000 (10–100 TU); 90 % block bootstrap (0.5 TU
+blocks, levels refitted, 500 replicates). Eliminating the levels gives an ARX, r0^n = Σ_j (Φ_j r0^{n−j} + Ψ_j q^{n−j}) +
+ξ; G = (I − ΣΦ)⁻¹ ΣΨ is the steady-state response of r0 to a sustained q anomaly (restoring if diag G < 0).
+
+**Verdict: (i) FAIL, (ii) PASS, (iii) FAIL (borderline) → do not build the online part.**
+
+| QoI | Z[0,6] | E[0,6] | Z[7,15] | E[7,15] | Z[16,32] | E[16,32] |
+|---|---|---|---|---|---|---|
+| (i) one-step MSE gain over the partner, % | −0.00 [−0.53, 0.06] | 0.02 [−0.53, 0.08] | −0.02 [−0.46, 0.11] | −0.08 [−0.72, 0.02] | −0.04 [−0.55, 0.07] | −0.02 [−0.42, −0.01] |
+| (i) gain at 0.1 and 0.5 TU (open loop on the recorded q), % | −0.06 [−1.30, 0.17] | −0.01 [−1.27, 0.18] | −0.26 [−1.48, 0.08] | −0.35 [−2.27, −0.02] | −0.09 [−0.78, 0.00] | −0.17 [−1.03, −0.09] |
+| (i) diag G | −0.0000 [−0.0008, 0.0005] | −0.0006 [−0.0021, 0.0005] | −0.0031 [−0.0059, −0.0015] | −0.0002 [−0.0024, 0.0018] | 0.0022 [−0.0068, 0.0108] | −0.0094 [−0.0194, −0.0019] |
+| (ii) ρ1 of the last level (p = 2), held out | 0.030 | 0.020 | 0.005 | 0.005 | −0.001 | 0.002 |
+| (ii) R² of level 2 / of a third level | 0.505 / 0.500 | 0.505 / 0.500 | 0.465 / 0.505 | 0.467 / 0.505 | 0.496 / 0.503 | 0.488 / 0.502 |
+| (iii) max_l \|corr(r_2^n, q^{n+l})\|, l = −20..20, held out | 0.032 | **0.056** | **0.053** | 0.050 | 0.047 | 0.018 |
+| (iv) long-run variance ratio of the drawn r0: EMR / partner / m2 | 2.35 / 2.35 / 2.31 | 2.20 / 2.19 / 2.16 | 2.73 / 2.69 / 2.51 | 3.10 / 3.09 / 2.96 | 1.58 / 1.57 / 1.69 | 1.86 / 1.83 / 1.99 |
+
+(The 0.1 and 0.5 TU gains agree to the digits shown: past ~10 steps both forecasts are the q-driven part alone.)
+
+- **(i) The QoI term carries nothing held out.** No QoI gains one step ahead; at 0.1–0.5 TU the term makes the
+  forecast slightly worse (resolved in E[7,15], E[16,32]). diag G is negative and resolved in Z[7,15] and E[16,32], but
+  it is collinearity among the six levels: at ridge 1e-2 it is −0.0004 / −0.0003 with the same zero gain. Along the
+  realised anomalies the q-driven part of r0 has ≤ 0.3 % of the ξ-driven part's variance; per step its sd is 0.5–1.2 %
+  of the sd of q's own one-step change.
+- **Why there is nothing to learn.** LinReg1_nt's training penalty (its own window noise) does not reach q^{n−1}, q*^n or
+  the bias: the noise is anchored at the prediction step. So its residual keeps the least-squares orthogonality in those
+  columns, and on the fit rows corr(q^n, r0^{n+1}) = 0.000 in all six QoIs (held out ≤ 0.055, positive, i.e. not
+  restoring). In-sample, the x-block can only undo the correlation with q^n that an AR re-creates through r0^n. Beyond the
+  levels' two-lag reach, corr(r0^n, q^{n−l}) over l = 1…200 lies in [−0.020, 0.017] on the fit rows and
+  [−0.020, 0.055] held out. The record holds no slow restoring for any hidden level to learn: the restoring the coupled
+  runs would need answers the closure's own draws, which the reference does not contain.
+- **(ii)** p = 2 by the stopping rule; a third level explains half its increment (KCG App. A's signature). Max |ρ_k| of
+  the last level over k = 1–20, held out: 0.02–0.05, except E[7,15] 0.118.
+- **(iii)** Three QoIs at or over 0.05 (cross-QoI maximum 0.056). The last level's variance follows the level
+  (corr(r_2², q) 0.12–0.34 held out), which constant-Q EMR cannot carry (step 2's power law can).
+- **(iv)** The EMR draws m2's low-frequency power (more in the middle band, less in the small scales). Offline it is m2
+  with full matrices; its one-step error is 0.9–3.8 % below m2's in four QoIs (resolved), all of it from the partner.
+- **Sensitivity** (point estimates, `--scan`): x = q*^{n+1} or dQ^n, ridge 0, 1e-4, 1e-2: p = 2 throughout, one-step
+  gain over the partner within ±0.15 %.
+- **(v) Added after the gate, on the literature session's request (lit note §5.5–5.6; reference only).**
+  - *Level noise from the discrete Lyapunov relation* (SLICK's recipe: the last level's Q such that the hidden state's
+    stationary covariance matches the data's) equals the one-step least-squares Q to three digits; it is PSD without
+    projection, and one noise at the last level matches the state's covariance up to 1e-4 (full) / 1e-6 (partner) of the
+    last block. Without x this is exact: the moment-form fit is Yule–Walker (tested). The drawn r0's sd is the data's on
+    the fit rows (1.000–1.001) and 0.95–0.99 of it held out, under either Q; long-run variance ratios unchanged. The
+    level noise changes neither the point forecasts nor the levels' residuals, so (i)–(iii) stand.
+  - *Persistence of each level* (spectral radius of I + its block on r_{m−1}): level 1 0.615 [0.594, 0.631], level 2
+    0.119 [0.099, 0.135]; the whole state 0.510 (partner the same to 0.01). No near-unit root (flag at 0.95; gotcha #73).
+- **(vi) Clean record, KCG's own setting** (Rik, via the literature session: "Yes, rerun clean"; `--clean`): main level
+  LinReg1 (λ = 0), r0 its residual on the recorded history, no window noise, no m2 (no deployed AR shares LinReg1's
+  mean); split, partner, stopping rule and bootstrap as above. **Verdict unchanged: (i) FAIL, (ii) PASS, (iii) FAIL.**
+  - (ii) p = 1: r0 is already white (R² of level 1 0.500–0.509, of a second 0.500; held-out ρ1 −0.019 to 0.040). One
+    level is the stopping rule's minimum; it only re-reads a white r0, so no hidden memory exists to fit.
+  - (i) one-step gain over the partner −0.002 to +0.002 %, none resolved; at 0.1–0.5 TU below 0.005 % in size. diag G
+    within ±0.0002, nothing resolved; the q-driven share of r0's variance < 0.1 %, per step ≤ 6.3e-4 of q's own change.
+  - corr(r0^n, q^{n−l}), l = 1…200: [−0.013, 0.011] on the fit rows (least squares makes r0^{n+1} orthogonal to the
+    whole 5-step window), [−0.008, 0.038] held out, positive at short lags in the middle and small scales.
+  - (iii) 0.029–0.069 held out (E[0,6] 0.069, Z[7,15] 0.054, E[7,15] 0.062 over 0.05); corr(r_1², q) 0.11–0.35.
+  - Persistence: level 1 0.022 (bootstrap 0.035–0.100, biased upward near zero), whole state 0.022. Long-run variance
+    ratio of the drawn r0 0.97–1.00 (white). Lyapunov level noise = least-squares Q.
+  - Reading: with the clean mean the residual is white and orthogonal to the window, so the EMR has neither colour nor
+    QoI dependence to carry; with the noise-trained mean it has colour (p = 2, as m2) but still no QoI dependence.
+- **Tests (V99).** Filter algebra; `fir_cov` exact on circular data; block moments = `resid_lagcov`'s convention; the
+  partner = the least-squares VAR(p); white input R² = ½ per level; the ARX regenerates a simulated EMR path exactly;
+  k-step errors; Lyapunov, long-run ratio and gain against closed forms. Successive least squares does NOT recover a
+  two-level generating EMR level by level when x is exogenous (level 1 misses r_1, which correlates with r0); one level
+  is recovered. The gate reads the ARX the fit implies.
+
+## 40. An "X-only" mean model, offline: the regressor without the past corrections (2026-11-11, laptop; Rik: "Yes, check it")
+
+Card `analysis/cards/xonly.md` (criterion written before the run; the table is in its Post hoc); script
+`analysis/xonly_offline.jl` (`--project=.`, 1 min); spec `meta_files/lit_own_draws_2026-11-11.md` §5.6 (Crommelin &
+Edeling 2021, Gagne 2020: conditioning on the closure's own previous subgrid term is not robust). λ = 0, h = 5, LinReg1's
+target, scaling and fit rows; judged on 10–100 TU; unit LinReg1's clean rms; 90 % block bootstrap as §39.
+
+**Verdict: both variants FAIL the card's criterion (middle-band response ≤ 0.8 with an error clearly below
+LinReg1_nt's) → no coupled runs.**
+- **A, [q*^n; q*^{n−1…n−5}; 1]:** error 8.2 / 15.0 × LinReg1's in Z/E[7,15] (LinReg1_nt 1.96 / 2.12, LinReg7 7.7 / 11.8);
+  response per unit draw 4.4 / 2.8 (LinReg1 2.46 / 2.38). Its recorded residual is strongly coloured (lag 1 up to 0.98,
+  long-run variance ratio 44–88).
+- **B, [q*^n; q^{n−1…n−5}; 1]:** error 1.01 / 1.03 × LinReg1's in the middle band (1.26–1.27 in the large scales);
+  response 2.30 / 2.06, nearly LinReg1's. The corrected levels carry the corrections too
+  (q^{n−1} − q^{n−2} = tendency + dQ^{n−1}, the tendency from q*^n), so B spans nearly LinReg1's space.
+- **Reading:** the past corrections cannot be removed from our regressor without removing the skill. The configuration
+  of Crommelin & Edeling (A) costs what LinReg7's ridge costs offline and responds more, not less.
+- cond(X'X) 3.4e12 (LinReg1), 6.6e10 (A), 3.7e10 (B).
+- The response formula √((noisy/fitted)² − 1) equals the gain for a clean-residual Σ (LinReg1, A, B). For LinReg1_nt's
+  self-consistent Σ it gives 0.20; the 0.66 / 0.76 quoted for LinReg1_nt is the gain.

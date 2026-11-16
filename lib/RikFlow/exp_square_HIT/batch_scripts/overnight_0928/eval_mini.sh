@@ -3,7 +3,7 @@
 # baseline given, the unpaired score (spread-skill), and the tail census.
 # usage: eval_mini.sh <run> <baseline> [<baseline> ...]   (names without the D6mini_ prefix)
 R=/export/scratch2/rik/time_series_TO/.claude/worktrees/overnight/lib/RikFlow
-L=/ufs/rik/.claude/jobs/5801b24a/tmp/logs
+L=${OVERNIGHT_LOGS:-$HOME/overnight_logs}
 O=$R/analysis/output
 cd "$R" || exit 1
 export TMPDIR=/export/scratch2/rik/tmp

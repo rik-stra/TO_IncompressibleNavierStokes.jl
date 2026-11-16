@@ -277,6 +277,20 @@ noise process, so a gated step does not shift every later draw of the member's s
 The threshold is the field `gate` (keyword, default `TURBULENCE_GATE`; `0.0` switches it off). Since
 the draw precedes the gate, a gate-off run with the same seed is the gated run's common-random-numbers
 partner: identical up to the step before the first firing, and differing from that step on.
+
+# Noise on the initial history (optional, 2026-11-11; card `analysis/cards/histnoise.md`)
+
+`hist_eta` (keyword, default `nothing`): an `n_qoi × h` matrix of raw corrections, column `j` = η^{n-j}
+(the newest first), added to the history **once, at the end of the replay**, as the closure's own
+draws would have left it (paper Eq. window noise, anchored at the prediction step `n`):
+
+    q^{n-k}  -= η^{n-k+1} + ... + η^{n-1}     (k ≥ 2; q^{n-1} stays as replayed)
+    q^{n-k*} -= η^{n-k}   + ... + η^{n-1}
+
+so every lag's dQ and Dq* carry their own η once, and the current predictor q^{n*}, which comes from the
+solver, is untouched. Only the closure's history buffer changes, never the LES state. It touches no
+`rng`, so the member's draw stream is the clean run's; `hist_eta = zeros` reproduces the clean run bit
+for bit (`x - 0.0 == x`). Defined for a white residual and `hist_var = :q_star_q` only.
 """
 struct LinReg
     c
@@ -294,8 +308,9 @@ struct LinReg
     ar          # nothing (white η), or the AR(p) residual state -- see `load_ar_residual`
     scale       # nothing, or step 2's power-law scale -- see `load_powerlaw_scale`
     gate::Float64   # turbulence-gate threshold; TURBULENCE_GATE by default, 0.0 = off
+    hist_eta        # nothing, or the n_qoi × h raw draws put on the history at the end of the replay
 
-    function LinReg(file_name, rng, ArrayType; q_hist = nothing, spinnup_data = nothing,
+    function LinReg(file_name, rng, ArrayType; q_hist = nothing, spinnup_data = nothing, hist_eta = nothing,
                     gate::Real = TURBULENCE_GATE)
         isfinite(gate) && gate >= 0 || error("LinReg: gate threshold $gate must be finite and >= 0")
 
@@ -313,7 +328,19 @@ struct LinReg
         if !isnothing(spinnup_data) && isnothing(q_hist)
             @error "Spinnup not implemented without history"
         end
-        new(c, stoch_distr, scaling, q_hist, spinnup_data, counter, hist_var, include_predictor, fitted_qois, target, rng, ArrayType, ar, scale, Float64(gate))
+        if !isnothing(hist_eta)
+            isnothing(ar) && isnothing(scale) ||
+                error("LinReg: hist_eta is defined for a white residual only (this file has an AR or a scale)")
+            hist_var == :q_star_q || error("LinReg: hist_eta needs hist_var = :q_star_q, not $hist_var")
+            !isnothing(q_hist) && !isnothing(spinnup_data) ||
+                error("LinReg: hist_eta needs a history and a replay (q_hist, spinnup_data)")
+            nq_ = size(q_hist, 1) ÷ 2
+            size(hist_eta) == (nq_, size(q_hist, 2)) ||
+                error("LinReg: hist_eta is $(size(hist_eta)), expected ($nq_, $(size(q_hist, 2)))")
+            all(isfinite, hist_eta) || error("LinReg: hist_eta is not finite")
+            hist_eta = Matrix{Float64}(hist_eta)
+        end
+        new(c, stoch_distr, scaling, q_hist, spinnup_data, counter, hist_var, include_predictor, fitted_qois, target, rng, ArrayType, ar, scale, Float64(gate), hist_eta)
     end
 end
 
@@ -455,12 +482,29 @@ function ar_warm_residual!(m::LinReg, q_star, dQ)
     return ar
 end
 
+"""
+    apply_hist_eta!(m::LinReg)
+
+Put `m.hist_eta` on the history (see the docstring of `LinReg`, "Noise on the initial history"); called
+once, right after the last replayed step's history push. Subtraction only, so zeros leave it bit-identical.
+"""
+function apply_hist_eta!(m::LinReg)
+    E = m.hist_eta
+    nq, h = size(E)
+    C = m.ArrayType(convert(Matrix{eltype(m.q_hist)}, cumsum(E; dims = 2)))   # C[:, k] = η^{n-1} + ... + η^{n-k}
+    h > 1 && (m.q_hist[1:nq, 2:h] .-= C[:, 1:(h - 1)])        # q^{n-k},  k = 2..h
+    m.q_hist[(nq + 1):(2nq), 1:h] .-= C                       # q^{n-k*}, k = 1..h
+    return m
+end
+
 function get_next_item_timeseries(time_series_method::LinReg, q_star)
     if !isnothing(time_series_method.q_hist)  # if the model uses history
         n_qoi = size(q_star,1)
         nspin = size(time_series_method.spinnup_data,2)
+        last_replay = false
         if time_series_method.counter[] < nspin # for the first few steps, directly read dQ
             time_series_method.counter[] += 1
+            last_replay = time_series_method.counter[] == nspin
             dQ = time_series_method.spinnup_data[1:n_qoi, time_series_method.counter[]]
             # AR warm start: the last p replayed steps whose history is full (see the docstring)
             if !isnothing(time_series_method.ar)
@@ -499,6 +543,8 @@ function get_next_item_timeseries(time_series_method::LinReg, q_star)
             time_series_method.q_hist[1:n_qoi,1] .= q_star + dQ
             time_series_method.q_hist[n_qoi+1:end,1] .= q_star
         end
+        # noise on the initial history: once, after the last replayed step's push (docstring of LinReg)
+        last_replay && !isnothing(time_series_method.hist_eta) && apply_hist_eta!(time_series_method)
     else    # if the model does not use history, predict dQ directly from q_star
         q_star_sc = scale_input(q_star, time_series_method.scaling.in_scaling)
         data = vcat(q_star_sc, ones(eltype(q_star_sc), (1,1)))
