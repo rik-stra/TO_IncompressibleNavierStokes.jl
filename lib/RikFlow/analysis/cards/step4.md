@@ -788,3 +788,6 @@ Runs:
   C7 mechanism in its strongest form.
 - **Verdict for C7:** DAgger with TO tracking as the expert did not improve the closure here. It made it much worse
   online, although every one-step and push diagnostic looked acceptable.
+
+**Closed (2026-11-17, Rik: "ok we close this direction").** No further DAgger work. Trajectory figure (replica 1,
+40–45 TU zoom, pooled densities): hand-over notes, `dagger_longrun_traj.png`.
