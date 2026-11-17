@@ -389,3 +389,402 @@ up while the noise averages down, so the squared block-mean residual weighs δ²
   (50, 0.3) +0.006 / −0.079 (low-tail sign negative for 8 of 9 seeds): **fail, the wrong direction** (anti-restoring at
   the E[0,6] lows, B's failure mode). **No (k, λ) passes; per the rule above, no coupled run.** The penalty lowers the
   record's bias and pushes the wrong way off the record (the caveat). Closed-loop kernel prediction not computed.
+
+## DAgger on k1: fit, roll out coupled, refit (opened 2026-11-16, before any run; Rik: "Yes, use rollouts"; hand-over `dagger_k1.md`)
+
+Why (paper claim C7): the long-run mean is set by the mean push on the closure's OWN states (tests 1, 2 and 4, B). A
+one-step loss on the record sees only recorded histories plus injected noise: the windowed loss fixed the record's
+push and flipped it off the record. On the record k1's E[0,6] residual is +0.074 ‰/step, while k1a's long runs sit
+3.3 % low. Inside the training window the reference and the forcing are known, so on any state a coupled run visits
+there TO tracking (the expert) gives a one-step target. Question: does training on the closure's own states, with the
+expert's targets, improve the coupled closure? It replaces P2 (the long-run-bias penalty).
+
+**The target, checked on the record first (2026-11-16, desktop, the QoI caches):**
+- The recorded correction is TO's request, `dQ^c = q_ref[:, c+1] − q*[:, c]` exactly (max difference 0). `q*[:, c]` is
+  the LES after the solver step c and before the correction; `q_ref[:, c+1]` is the reference at the same time.
+- The fit's target is the REALIZED correction `q[:, c+1] − q*[:, c]` (Rik, 2026-10-22). It differs from the request by
+  the tracking error. That is negligible in Z/E[0,6] and Z/E[7,15] (mean ≤ 0.009 ‰ of the level per step, rms ≤ 0.005
+  sd(dQ)), but +0.52 / +0.32 ‰/step in Z/E[16,32] (rms 0.04 sd, correlation −0.98 with the request). That offset is
+  larger than the pushes at stake, so the request and the realized correction must not be mixed.
+- **Rollout target = the realized tracking correction, built as the record's:** after each solver step, TO's tracking
+  correction for `q_ref − q*` is applied to a COPY of the field and the QoIs are measured, `q_trk`. The target is
+  `q_trk − q*`. The closure's own correction is then applied to the field, and the run continues on the closure. The
+  request is stored too, as a diagnostic. Check: over the replayed warm-up (recorded corrections) the stored request
+  must equal the record's dQ, and `q_trk` the record's `q`, to the LES's reproducibility.
+
+**Recipe:** k1's exactly: LinReg1_nt skip, CNN (C 16, K 2, D 64), CRPS + learned diagonal head, INNOISE = head from
+lrs:LinReg1_nt, the zero-start fix, wd ∈ {0.3, 1} by the protocol, seeds 1–3, refit on all 1–10 TU. Seed 1 is exported
+`headcorrnt`, as k1a.
+- **Refit from scratch each iteration, not warm-started.** That is DAgger's standard. Each iterate is then "k1's recipe on
+  the aggregated data", and comparable with k1 seed by seed. A warm start would let early stopping keep k1.
+- Iteration 0 is k1a, the deployed closure. Its recipe control is the λ = 0 fits `skipnthwl_k0_l0_LinReg1_nt_crps_wd*`,
+  which equal the zero-start k1 bit for bit.
+
+**Rollouts** (desktop GPU, Float64, `tools/dagger_rollout.jl`):
+- **Starts:** the tracked record's saved fields at t_k = 1.00, 1.25, …, 9.25 TU (34 starts). Each replays nwarm = 20
+  recorded steps (≥ the closure's window), then runs H_max = 200 free steps on the closure.
+- **Members and forcing:** M = 4 members, seed `hash((:dagger, iteration, k, member))`; the reference's OU forcing
+  (`ou_advance = n_k`), shared.
+- **Stored per step:** the closure's inputs as it saw them (`q*` and its applied dQ), `q_trk`, the request and the lead.
+- **Horizons:** H = 200, and H = 50, the first 50 free steps. In iteration 1 both use the same rollouts; from iteration 2
+  each H rolls out with its own refit.
+- **Deviation rule:** a sample is dropped when the tracking request is off the record's range. The statistic is
+  max_QoI |dQ_req − m|/s, with m and s the record's mean and sd on 1–10 TU. The threshold K is that statistic's 99.9 %
+  quantile over the record's 1–10 TU rows. Dropping beyond K keeps the "pull the whole deviation back in one step"
+  targets out. The kept fraction by lead is reported.
+
+**Aggregation and loss.** Each update adds ρ × the CRPS on a rollout batch to k1's record batch loss.
+- The record batch: 256 rows, CRPS, own noise injected, learned head.
+- The rollout batch: 256 rows from all the rollouts aggregated so far.
+- No injection on rollout rows: they carry the closure's real draws and errors.
+- The head is stop-gradient on the rollout term, so the rollouts move only the mean. The head stays learned on the
+  record, as k1's.
+- The skip's prediction on a rollout row is computed from that rollout's history.
+- **ρ = 1:** the rollouts get the record's total weight, whatever their number.
+- **Stage 1 rows:**
+  - Fit rows: the record's 1–8.2 TU rows, plus the rollouts whose free segment ends by 8.2 TU.
+  - Validation rows: the record's 8.2–10 TU rows, plus the rollouts that start at or after 8.2 TU.
+  - Early stopping and the wd choice use record CRPS + ρ × rollout CRPS on the validation rows.
+- **The refit** takes all rows.
+
+**Iterations:** at most 3.
+- Iteration i rolls out with iteration i−1's seed-1 closure and aggregates every rollout so far.
+- Logged per iteration, on k1a's long-run states (`drift_gate.jl` measure, antithetic where needed):
+  - the push against the previous iterate and against k1a;
+  - the kept fraction;
+  - the rollout residual's mean by lead.
+- Iterations stop early when the E[0,6] push against the previous iterate is below 0.01 ‰/step, both bulk and low
+  tail.
+
+**Offline gate.** Per (H, iteration) at its protocol wd, seed means; scored on 10–100 TU only.
+- **(i)** One-step CRPS under own draws on the held-out record within 0.5 % of k1's (λ = 0 control: 0.887).
+- **(ii)** The push against k1a on k1a's long-run states, E[0,6]:
+  - the low tail (≤ 5 % of the reference's levels) is upward: seed mean > 0, and > 0 for at least 2 of 3 seeds;
+  - the bulk (≤ 75 %) is ≥ −0.025 ‰/step;
+  - the profile for all QoIs is reported.
+- **(iii)** The response to own draws ≤ 1.05 × k1a's, max over QoIs.
+- **Diagnostics:**
+  - the closed-loop predicted bias at 0.5 TU (the review's kernel);
+  - held-out rollouts (starts in 10–100 TU, 20 starts × 4 members): the rollout target's mean residual by lead,
+    against k1a's, for the candidate only.
+- **Candidate:** the last gate-passing iteration of the H with the larger seed-mean E[0,6] low-tail push. If none
+  passes, there is no coupled run.
+
+**Coupled:** the candidate, seed 1: 5 long runs with k1a's replica seeds, plus the training hindcast. Snellius or the
+desktop; every Snellius step on Rik's OK.
+- **Rule: better than every k1a variant.** The variants are seeds 1–3 and noise ×0.92 / ×1.08, with D 0.32–0.40 and
+  b −2.6 to −3.8 %. Success needs all of:
+  - D ≤ 0.25 and |b| ≤ 2 %;
+  - KS mean matched ≤ 0.24 and mean+sd matched ≤ 0.25, the worst k1a variant's (no worse width or shape);
+  - collapses per 100 TU ≤ 6.4 (k1a's).
+- Otherwise not. Also reported: the short-lead calibration (training hindcast SS ratio and error) and peaks per 100 TU.
+- If it succeeds, C7 gains "one-step losses on recorded data do not constrain the push; training on the closure's own
+  states does". Otherwise only the mechanism goes in.
+
+**Expected:**
+- The rollouts sit where k1a's runs go low. Their targets pull E[0,6] up there, so the refit should push up at the lows
+  (gate ii) at a small record-CRPS cost.
+- Risks:
+  - Targets on drifted states restore strongly. That over-damps: a narrower distribution, fewer peaks. The K rule
+    limits it.
+  - The hindcast gap between k1 and nt opens only at leads 100–200, so H = 50 may see too little of the drift. H = 200
+    sees more, but K drops its late leads.
+- Whether 2–3 iterations move the long-run mean by the ~2 % needed is open.
+
+**Amendment 1 (2026-11-16, after the smoke, before any fit; Rik: "Fit all three").**
+
+Why:
+- The smoke (k1a, 2 starts × 2 members, 40 free steps) and the tools' checks pass:
+  - over the replayed warm-up the rollout reproduces the record, `q_trk` 1.6e-16 and the request 5e-15 relative;
+  - the rows built from a rollout give k1a's deployed mean on that history to 1.2e-6 target sd.
+- But off the record the one-step request pulls back the whole accumulated deviation, dev = q_ref^n − q_run^n. Split
+  it as request = T_tend + dev. dev in sd(dQ), Z06 / E06:
+  - lead 1: 0.007 / 0.004;
+  - leads 2–5: 1.3 / 3.2;
+  - leads 6–25: 4.2 / 6.9;
+  - leads 26–50: 8.1 / 5.2.
+- The deviation rule keeps 50 % of leads 2–5, 20 % of 6–25 and none after. The kept targets' mean is −3.7 / −5.4
+  ‰/step in Z/E06 (minus the skip), so they are dominated by the pull-back.
+- A network that reads its own noisy corrections would learn to undo its own draws. The expert treats the closure's
+  legitimate divergence from this one reference realization as error.
+
+The three targets, all fitted on the same rollouts (`RIKFLOW_CNN_DAGGER_TARGET`):
+- **trk:** as carded, the pre-registered control.
+- **tend:** T_tend = (q_ref^{n+1} − q_ref^n) − (q*^n − q_run^n), the correction that gives this step the reference's
+  increment.
+  - On the record it equals the fit's realized target: rms 0.002 sd(dQ), mean 0.000 in every QoI.
+  - Off it, it is the reference's increment, not the one at the closure's state. That is a first-order bias −J·dev:
+    too little restoring at deviated states.
+- **relax:** T_tend + dev/τ, with τ per QoI the reference level's integral time on 1–10 TU (`correlation_time`).
+  - Tracking relaxed over the dynamics' own memory.
+  - It removes tend's first-order bias, assuming the mean response to a perturbation decays like the ACF.
+
+Rules and gates:
+- **Deviation rule:** trk on the request, as carded; tend and relax on the target itself, with the record's request
+  mean, sd and K.
+- **Everything else unchanged:** recipe, H = 50 / 200, ρ, the gates and the coupled rule.
+- **Iteration 2 onwards:** only the (target, H) that pass the offline gate continue. If several pass, the coupled
+  candidate is chosen by the card's rule (the larger seed-mean E[0,6] low-tail push).
+- **Gate (ii) data:** k1a's long-run q/dQ, extracted on Snellius and copied to the desktop. Rik approved; the laptop
+  copies are gone.
+
+**Offline gate, scored 2026-11-17 (overnight desktop pipeline 2026-11-16 17:28–22:43; logs `tmp/dagger/`, hand-over
+`dagger_k1.md`). No (target, H, iteration) passes.**
+
+What ran: iterations 1–3 for all six variants (36 fits each), seed-1 rollouts between iterations; no failures.
+Iteration 1 rolled out k1a, 34 starts × 4 members, no divergence.
+
+**The fits barely trained.**
+- Every fit's best iterate is at update 0–600, mostly 100. The rate then decays to its floor and training stops near
+  8 000 updates; the control's best iterate is at 8 500.
+- Cause: the combined validation loss is dominated by the rollout CRPS (12–30, against the record's 4–6). That CRPS is
+  noisy, with 5 validation starts, and gets worse as the network learns the record.
+- Under the record-learned head the rollout term is in effect an L1 pull with full-size gradients: the head's sd is 3–5×
+  smaller than the rollout residuals.
+- Validation record CRPS at the best iterate: 4.3–6.0, against the control's 3.89.
+
+The gates (seed means):
+
+| gate | variants | result | limit |
+|---|---|---|---|
+| (i) own-draws CRPS, 10–100 TU | trk | 1.07–1.20 | 0.891 (control 0.887; LinReg1 0.990) |
+| | tend | 1.006–1.053 | |
+| | relax | 1.004–1.072 | |
+| (iii) response / control's | iteration 1 | fails: up to 1.52 in E[16,32] | 1.05 |
+| | it2–3 tend, it2–3 relax H50, it3 relax H200 | pass: 0.81–1.04 | |
+| (ii) E[0,6] push on k1a's long runs, bulk / low tail (‰/step) | it3 relax H200 | +0.22 / +0.45 | upward, bulk ≥ −0.025 |
+| | it3 tend H200 | +0.04 / +0.18 | |
+| | it3 relax H50 | +0.11 / +0.16 | |
+| | it3 tend H50 | +0.08 / +0.01 | |
+| | trk, every iteration | bulk −0.25 to −0.46 | |
+
+- Gate (i) fails everywhere.
+- For gate (ii), the λ = 0 control's push against k1a is +0.005 / −0.010, −0.000 / +0.122 and −0.020 / +0.022
+  (seeds 1–3).
+- The update-0 fits (relax H200 iteration 1, trk seeds 2–3) are the skip: +0.002 / +0.014.
+
+**Reading:**
+- The push follows the rollout target. tend and relax push E[0,6] up on k1a's states, more so by iteration 3. trk pushes
+  it down: the snap-back over-corrects.
+- But the closures are barely trained, so this is not a test of DAgger. The validation rule, not the method, failed.
+- No coupled run under this design.
+
+**Probe for a setting that trains (2026-11-17; post hoc, after the failed fits; Rik: "Lets first try to find 1
+hyperparameter setting that trains").**
+
+Two new switches in `dagger_data.jl`:
+- `DAGGER_STOP=record`: early stopping and wd on the record validation CRPS alone (k1's protocol). The rollout term is
+  then only in training.
+- `DAGGER_SCALE=own`: the rollout CRPS gets its own per-QoI sds, trained by that term only, never deployed. Then the
+  pull is ≈ r / s_roll instead of a full-weight ±1.
+
+Eight stage-1 fits on k1a's iteration-1 rollouts (seed 1, wd 1):
+
+| fit | target / H | stop | scale | ρ |
+|---|---|---|---|---|
+| P1 | relax / 50 | record | head | 1 |
+| P2 | relax / 50 | record | own | 1 |
+| P3 | relax / 50 | combined | own | 1 |
+| P4 | relax / 50 | record | own | 0.3 |
+| P5 | relax / 50 | record | own | 3 |
+| P6 | relax / 200 | record | own | 1 |
+| P7 | tend / 50 | record | own | 1 |
+| P8 | trk / 50 | record | own | 1 |
+
+"Trains" means both:
+- the best iterate is at update ≥ 3 000;
+- the record validation CRPS is within 1 % of k1's (the λ = 0 control, seed 1, wd 1: 3.892).
+
+The rollout residual's mean by lead is reported against the skip alone. A setting that trains goes back to the card's
+gates, and to Rik, before any iteration.
+
+**Probe results (2026-11-17, desktop, about 4 min per round).** Second round, after the first: ρ ∈ {0.1, 0.03} and the
+ρ = 0 baselines.
+
+| fit | best update | record val CRPS (k1 3.892) | rollout residual, Z06 / E06, leads 1–50 (‰/step) |
+|---|---|---|---|
+| ρ = 0 (relax 50, relax 200, tend 50) | 8 500 | 3.8918 = k1, bit for bit | relax +0.179 / +0.128; tend +0.176 / +0.069 |
+| P1 (head), P2 (own), P5 (ρ 3), P6–P8 (own, ρ 1) | 0 | 4.257 (update 0) | — |
+| P3 (combined stop) | 0 | — | — |
+| P4 own, ρ 0.3 | 9 300 | 4.027 (+3.5 %) | +0.174 / +0.062 |
+| P9 relax 50, own, ρ 0.1 | 15 000 | 3.895 | +0.158 / +0.120 |
+| P10 relax 50, own, ρ 0.03 | 8 500 | 3.894 | +0.177 / +0.118 |
+| P11 relax 200, own, ρ 0.1 | 19 400 | 3.903 | E06 at leads 51–100 −0.157 (ρ 0: −0.146) |
+| P12 tend 50, own, ρ 0.1 | 15 000 | 3.885 | +0.154 / +0.078 |
+| P13 relax 50, head, ρ 0.1 | 15 000 | 3.905 | — |
+| P14 trk 50, own, ρ 0.1 | 19 400 | 3.916 | — |
+
+Readings:
+- **ρ ≥ 1 never trains.** At ρ = 1 the record fit's 0.5 SSE is 4.6 at 1k updates (k1 2.8). The fit is worst in
+  Z/E[7,15]: rms / LS 2.5 / 3.8, against k1's 1.7 / 2.0.
+- **ρ = 0.1 trains, with either scale and any target.** But it barely moves the rollout residual's mean: ≤ 0.02 ‰/step
+  against ρ = 0.
+- **ρ = 0.3 halves E[0,6]'s residual on the rollout rows.** It costs 3.5 % record CRPS, beyond gate (i)'s 0.5 %.
+- **The targets have the record's size.** On the rollouts the tend target's sd is 0.9–1.36 sd(dQ), with the record's
+  slope on the LES increment at every lead. So the conflict is not a different scale: the rollout targets' conditional
+  mean differs from the record's, mostly in Z/E[7,15].
+- **The rollout signal for k1:** E[0,6] residual +0.13 ‰/step at leads 1–50 and −0.15 at 51–100. That is not a clean
+  one-signed drift.
+- Rik, 2026-11-17: "this extension needs a deep dive". The paper is written without it.
+
+**Diagnosis of the Z/E[7,15] conflict (2026-11-17; Rik: "Diagnose Z/E[7,15] conflict").**
+
+Method: `cnn_mean_fit.jl` with `RIKFLOW_CNN_DAGGER_DIAG`, on k1a's iteration-1 rollouts (all rows, H 200), against the
+ρ = 0 network (= k1). Units are the standardised target: the record's rms = 1, and 1.25 / 1.59 in Z/E[7,15] with the
+injected noise. Logs `tmp/dagger/diag_{relax,tend,trk}.log`.
+
+Rms of the rollout target around the skip, Z715 / E715 (tend and relax alike):
+
+| lead | rms | note |
+|---|---|---|
+| 1 | 1.08 / 0.98 | the record, as it must be |
+| 2 | 2.0 / 2.2 | |
+| 3–5 | 3.4 / 4.0 | |
+| 6–25 | 3.8 / 6.2 | |
+| 26–50 | 4.9 / 8.3 | |
+| 101–200 | 6.7–7.9 / 10.0–11.5 | |
+| 1–200, Z/E[0,6] | 1.3–3.5 | |
+| 1–200, Z/E[16,32] | 1.1–3.9 | |
+
+trk is 25–440: the snap-back.
+
+The extra variance is noise the QoI history cannot see:
+- Neither k1's network nor least squares fitted on the record (`LS_rec`) reduces it.
+- Least squares fitted on the rollouts themselves (in-sample) still leaves 5.1–5.8 / 7.7–8.6 in Z/E715.
+- No input group alone explains more than 24 % of what LS_rec leaves: q*^n 4–8 %, each dQ lag ≤ 10 %, each q* lag ≤ 9 %,
+  the increments 13–24 %.
+
+It appears after ONE closure step (lead 2). One correction of k1a, whose noise in [7,15] is 2.7–3.6 × the record
+residual, changes the velocity field. The next solver increment then differs from the reference's by field-level detail
+that six QoIs do not carry. The expert's label at a rollout state therefore contains that unobservable difference.
+
+The systematic part, LS_rec's mean residual on the rollouts:
+
+| QoI | leads | mean residual (target units) |
+|---|---|---|
+| Z/E[16,32] | every lead | +0.36 to +0.82 |
+| Z/E[7,15] | up to 25 | +0.3 to +0.7 |
+| Z/E[7,15] | after 25 | ±0.3 |
+| Z/E[0,6] | after 5 | mixed sign, −0.20 to +0.59 |
+
+Readings:
+- At ρ = 1 the network chases noise 4–11 × the record residual, mostly in [7,15], and loses the record.
+- At ρ = 0.1 the learnable part (≈ 0.5 sd, mainly [16,32]) is too weak a signal to move.
+- On k1a's own states over 0.5 TU the expert asks for no clear E[0,6] change. It asks for more correction in
+  Z/E[16,32].
+
+For the deep dive:
+- **Labels:** average the noise out with more members per start, and learn only a low-dimensional push from the
+  rollouts (e.g. a level-dependent offset per QoI) instead of the full network.
+- **Or the expert:** a fresh reference from the rollout state; expensive.
+
+**Plan B, a low-dimensional push (2026-11-17; Rik: "Yes, plan it"). Stage A, the power check, was run first, on the
+existing rollouts, before any new run.**
+
+Design:
+- **Estimator:** p = mean(T − applied correction), ‰ of the level per step, on k1a's rollouts. The applied correction is
+  k1a's mean plus zero-mean draws, so p is unbiased for the push the expert asks for.
+- **Deployment:** a proportional offset per QoI (`scaling.dq_offset` + `offset_ref`, no src change).
+- **Iteration:** DAgger on the offset, rolling out again with each offset closure, as on the card.
+- **Size needed:** test 3 maps the bulk E[0,6] push monotonically onto b: −0.050 → −11.4 %, 0 → −3.3 %, +0.059 → +1.9 %.
+  So k1a needs about +0.04 ‰/step to reach b ≈ 0.
+- **Rule:** go on only if p in E[0,6] can be resolved to SE ≤ 0.013 ‰/step, a 3σ detection, with a feasible number of
+  rollouts.
+
+**Stage A result** (`tmp/dagger/push_power_it1.log`, `p1632_check.jl`; clusters = the 34 starts, since members share
+the field and the forcing):
+
+| quantity, leads 1–200 | relax | tend |
+|---|---|---|
+| p E[0,6], bulk (‰/step) | +0.28 ± 0.26 | −0.01 ± 0.13 |
+| p E[0,6], low tail (‰/step) | −0.26 ± 0.34 | −0.51 ± 0.28 |
+
+- The SE over members is about 0.58 × the SE over starts. The variance between starts dominates, so more members do not
+  help.
+- **The drift itself:** the mean (q_run − q_ref) at leads 191–200 is +0.8 ‰ in E[0,6], SE 20 ‰. k1a's long-run bias is
+  −33 ‰.
+- **Z/E[16,32]: p = +0.55 / +0.36 ± 0.16 is a units artefact.** The closure's realized-minus-requested correction is
+  +0.50 / +0.31 ‰/step at every lead, as TO's on the record (+0.52 / +0.32). T is in realized units, the applied
+  correction a request. In realized units p is 0.00–0.10, within one SE.
+- **Verdict: the rule fails, by a factor of 10–20 in SE.**
+  - It would need 34 × (0.13–0.26 / 0.013)² ≈ 3 400–13 600 independent starts.
+  - The 9 TU training window holds 36 fields and its starts share one forcing.
+  - Even rollouts over the whole 100 TU reference (≈ 370 starts, which breaks the held-out protocol) would leave SE
+    ≈ 0.04–0.08, still 3–6 × too coarse.
+- No offset is estimated and nothing is run.
+
+**What this says for C7:**
+- The per-step push that sets k1a's long-run mean (≈ 0.04 ‰/step) cannot be identified from expert-labelled rollouts on
+  this reference.
+- One-step tracking labels off the reference are snap-back.
+- Tendency labels carry field-level noise 4–11 × the record residual after a single closure step.
+- What is left is below the resolution the reference can supply.
+
+**Online test of the most promising setting (2026-11-17; Rik: "Can we train and evaluate online the most promising
+setting?").** Written before the fits. Gate (i) is waived at Rik's request; every other gate is reported.
+
+Candidates: iteration 1 on k1a's rollouts, `DAGGER_STOP=record`, `DAGGER_SCALE=own`, the k1 recipe, wd {0.3, 1} by
+the record validation CRPS, seeds 1–3, refit, export `headcorrnt`:
+- relax H 50, ρ 0.3 (the probe's P4, the only ρ that trained and moved the rollout residual);
+- relax H 50, ρ 0.2;
+- tend H 50, ρ 0.3;
+- relax H 200, ρ 0.3.
+
+**Pick:** the candidate with the largest seed-mean bulk E[0,6] push against k1a on k1a's long runs, among those with:
+- low-tail push ≥ −0.035 ‰/step (test 3's guard against B);
+- own-draws CRPS ≤ 1.05 × k1's.
+
+Test 3's map gives the push's predicted b, written down before the runs. If no candidate qualifies, there is no online
+run.
+
+**Online:** seed 1, 5 × 100 TU with k1a's replica seeds (`12_online_StochLSTM.jl 2 <r>`), on the desktop GPU. Scored
+with the card's coupled rule: D ≤ 0.25, |b| ≤ 2 %, the KS split, collapses ≤ 6.4 per 100 TU. The training hindcast
+comes later if it is worth it.
+
+**Fits and pick (2026-11-17 10:33–10:50; logs `tmp/dagger/cand.log`, `push_c1.log`, `gain_c1.log`).** wd 1 was chosen
+for all four.
+
+| candidate | record val CRPS, seed mean (k1 3.89) | own-draws CRPS (k1 0.887) | E[0,6] push vs k1a on k1a's runs, bulk / low tail (seed mean, ‰/step) |
+|---|---|---|---|
+| relax H50 ρ 0.3 | 4.02 | 0.914 | −0.006 / −0.113 |
+| relax H50 ρ 0.2 | 3.96 | 0.901 | −0.006 / −0.058 |
+| tend H50 ρ 0.3 | 4.02 | 0.910 | −0.013 / −0.047 |
+| relax H200 ρ 0.3 | 4.05 | 0.915 | −0.020 / +0.129 |
+
+- The λ = 0 control's push is −0.005 / +0.044.
+- The responses to own draws are 0.88–0.99 × the control's: gate (iii) passes for all four.
+- Seed spread: bulk ±0.04–0.07, and the control's own spread is ±0.02.
+- **Pick: relax H200 ρ 0.3**, the only candidate with low tail ≥ −0.035 and CRPS ≤ 1.05 × k1's.
+  - Its seed 1 (`dagger_c1_relax_H200_r0.3_s1`) is deployed. It pushes +0.032 / +0.259.
+  - **Predicted b** from test 3's map: seed 1, bulk +0.032 against k1a → b ≈ −0.5 %. The seed mean (−0.020) would
+    predict ≈ −5 %.
+  - Expected: a higher E[0,6] low tail than k1a's (fewer collapses), D near k1a's. Written before the runs.
+
+**Runs and result (2026-11-17).**
+
+Runs:
+- Replica 1 on the desktop, 10:51–11:05. A 1 TU check with k1a reproduced its Snellius replica 1 to 1e-13.
+- Replicas 2–5 on Snellius (Rik: "consider doing the longruns on snellius"), gpu_a100 @ 6bf53ed8, jobs 29362748 / 50 /
+  52 / 54, about 11 min each, all 40 000 steps.
+- The closure's sha256 is `cdb0380b…4f1f00` on both machines.
+- Scored from q/dQ views on the desktop (`closures/*_view`): `longrun_stats.jl`, the decomposition, `peak_collapse.jl`,
+  `tail_bias.jl`. Logs `tmp/dagger/lr_*.log`.
+
+| 5 × 100 TU | D (single runs) | b (range) | CRPS₁₀₀ | KS raw / mean-m. / mean+sd-m. | sd / ref | peaks / collapses per 100 TU |
+|---|---|---|---|---|---|---|
+| reference | — | — | — | — | 1 | 8.0 / 4.0 |
+| k1a | 0.32 (0.17–0.51) | −3.3 % [−5.0, −1.1] | 0.369 | 0.32 / 0.19 / 0.20 | 1.02–1.07 | 2.6 / 6.4 |
+| **DAgger, relax H200 ρ 0.3, seed 1** | **1.79 (1.39–2.06)** | +3.7 % [+1.5, +4.8] | **1.201** | 1.79 / 1.77 / 0.37 | **2.5–4.2** | **38 / 37** |
+
+- **Fails the rule on every count.** 5 of 5 runs are stable, with no divergence.
+- **The closed loop is a relaxation oscillation:**
+  - 90 % of peaks are followed by a collapse within 2 TU, and 92 % of collapses are preceded by a peak.
+  - Collapse minima reach −3.6 reference sd.
+  - 20–28 % of samples fall below the reference's minimum, 5–32 % above its maximum.
+- b's sign is mixed across QoIs (E[0,6] −9.4 %, Z[0,6] +12.7 %). The split of b: low tail −20, middle +0.4, high +23.
+- **Seen next to the offline gates:** none of them warned. Record CRPS +3 %, own-draws CRPS +3 %, the response to own
+  draws 0.88–0.99 × k1's, and the E[0,6] push on k1a's states upward and moderate (+0.03 bulk, +0.26 tail for seed 1).
+  A one-step-modest change to the mean, trained on its own rollouts, turned the coupled system oscillatory. This is the
+  C7 mechanism in its strongest form.
+- **Verdict for C7:** DAgger with TO tracking as the expert did not improve the closure here. It made it much worse
+  online, although every one-step and push diagnostic looked acceptable.

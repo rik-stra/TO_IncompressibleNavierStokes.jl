@@ -437,6 +437,9 @@ if CHEAD === :inj
     end
 end
 
+# DAGGER (RIKFLOW_CNN_DAGGER, step-4 card "DAgger on k1"): rollout rows labelled by TO tracking, see dagger_data.jl
+include(joinpath(@__DIR__, "dagger_data.jl"))
+
 # RIKFLOW_CNN_SCORE = <run>[,<run>...] (dirs under TO_LSTM, each written with REFIT; 2026-10-26, the offline basis of
 # input-noise training, results_LSTMS.md Sec. 36): scores only, no fit. Per seed of each run, writes
 # `TO_LSTM/<RIKFLOW_CNN_SCORE_OUT, default step3/innoise_scores>/<basename of run>.jld2`:
@@ -541,10 +544,11 @@ function fit_cnn(C, lr, wd, seed)
     model = mkmodel(C)
     net, st = Lux.setup(rng, model)
     skip_start!(net)
-    ps = todev((; net, head = head_init(seed)))
+    ps = todev((; net, head = head_init(seed), dag_extra()...))
     st = todev(st)
     rule = wd > 0 ? Optimisers.AdamW(T(lr), (T(0.9), T(0.999)), T(wd); couple = true) : Optimisers.Adam(T(lr))
     opt = Optimisers.setup(rule, ps)
+    wd > 0 && haskey(ps, :droll) && Optimisers.adjust!(opt.droll; lambda = zero(T))
     # the head: no weight decay; trained only by the likelihood, or (its sds only) by the CRPS
     wd > 0 && Optimisers.adjust!(opt.head; lambda = zero(T))
     CLOSS in (:mse, :rmse) && Optimisers.freeze!(opt.head)
@@ -564,11 +568,17 @@ function fit_cnn(C, lr, wd, seed)
     val_in(p) = CINN === :none ? (Ava_d, Qva_d) : DEVF.(noisy_tensor(Xc[:, (ntr + 1):end], val_eta(p)))
     # SKIP under noise: the target minus the skip's response to the same window noise
     val_y(p) = CINN === :none || SKIPK === nothing ? Yva_d : DEVF(T.(Yva .- skip_dy(window_noise(val_eta(p)))))
-    vloss(p) = Float64(loss(p, val_in(p)..., val_y(p)))
+    # DAGGER: + rho x the rollout validation rows' CRPS (clean, the current head)
+    vloss(p) = Float64(loss(p, val_in(p)..., val_y(p))) + dag_vstop(p, out)
     # BLOCK: one block of CBK consecutive fit rows per update, from its own stream (start and window noise)
     brng = Xoshiro(seed + 4243)
     bpen(p, A, Q, Y) = T(CBL) * sum(abs2, sum(out(p, A, Q) .- Y; dims = 2) ./ size(Y, 2))
     bblock(p) = block_batch(brng, p, Linj, Atr_d, Qtr_d, Ytr_d, Xc, Ytr, ntr)
+    # DAGGER: one batch of rollout fit rows per update from its own stream (the record's shuffle untouched), clean,
+    # the head's sds stop-gradient (the rollouts move the mean only)
+    drng = Xoshiro(seed + 5813)
+    dpen(p, A, Q, Y) = T(CDAG_RHO) * head_crps(dag_bd(p), out(p, A, Q) .- Y)
+    dbatch(R) = (c = rand(drng, 1:R.n, CST.batch); (R.A_d[:, :, c], R.Q_d[:, c], R.Y_d[:, c]))
     best = (; val = vloss(ps), ps = deepcopy(ps), update = 0)
     # fit: 0.5 SSE on the clean fit rows at each validation, the training curve next to the validation one
     hist = (; update = Int[], val = Float64[], lr = Float64[], fit = Float64[])
@@ -593,6 +603,9 @@ function fit_cnn(C, lr, wd, seed)
                 if CBLOCK
                     bb = bblock(ps)
                     Zygote.gradient(p -> loss(p, Ab, Qb, Yb) + bpen(p, bb...), ps)[1]
+                elseif DAG
+                    db = dbatch(DAGTR)
+                    Zygote.gradient(p -> loss(p, Ab, Qb, Yb) + dpen(p, db...), ps)[1]
                 else
                     Zygote.gradient(p -> loss(p, Ab, Qb, Yb), ps)[1]
                 end
@@ -659,7 +672,8 @@ function fit_cnn(C, lr, wd, seed)
          nll_refit = gnll(rva_n, cov(permutedims(rtr_n))), crps_refit = crps_eval(rva_n, vec(std(rtr_n; dims = 2))),
          ho_ratio = rmsq(Yf[:, HO] .- yh) ./ rmsq(Yf[:, HO] .- lh), sd_fit_over_inj = sqrt.(diag(mom0(rtr_n)) ./ diag(Sb)))
     end
-    return (; ps = Lux.fmap(Array, pb), st = Lux.fmap(Array, st), device = CDEV, ho_ratio1, h = cfg.h, val_loss = best.val, val_half_sse = 0.5 * sum(abs2, rva) / size(rva, 2),
+    return (; ps = Lux.fmap(Array, pb), st = Lux.fmap(Array, st), device = CDEV, ho_ratio1, h = cfg.h, val_loss = best.val,
+            dag_val = DAG ? dag_vloss(pb, out) : NaN, dag_vstop = DAG ? dag_vstop(pb, out) : 0.0, val_half_sse = 0.5 * sum(abs2, rva) / size(rva, 2),
             nll_refit = gnll(rva, cov(permutedims(rtr))), crps_refit, head_ratio, ho_ratio, best_update = best.update, updates = upd,
             stop, nparams = Lux.parameterlength(model), loss = CLOSS, head = CHEAD, input = CINPUT, seq = CSEQ, act = CACT,
             init = CINIT, innoise = CINN, noisy, fit_ratio,
@@ -679,10 +693,11 @@ function refit_cnn(C, lr, wd, seed, hist, nupd; Linj = nothing)
     model = mkmodel(C)
     net, st = Lux.setup(rng, model)
     skip_start!(net)
-    ps = todev((; net, head = head_init(seed)))
+    ps = todev((; net, head = head_init(seed), dag_extra()...))
     st = todev(st)
     rule = wd > 0 ? Optimisers.AdamW(T(lr), (T(0.9), T(0.999)), T(wd); couple = true) : Optimisers.Adam(T(lr))
     opt = Optimisers.setup(rule, ps)
+    wd > 0 && haskey(ps, :droll) && Optimisers.adjust!(opt.droll; lambda = zero(T))
     wd > 0 && Optimisers.adjust!(opt.head; lambda = zero(T))
     CLOSS in (:mse, :rmse) && Optimisers.freeze!(opt.head)
     CLOSS === :crps && Optimisers.freeze!(opt.head.Araw)
@@ -699,6 +714,10 @@ function refit_cnn(C, lr, wd, seed, hist, nupd; Linj = nothing)
     brng = Xoshiro(seed + 4243)
     bpen(p, A, Q, Y) = T(CBL) * sum(abs2, sum(out(p, A, Q) .- Y; dims = 2) ./ size(Y, 2))
     bblock(p) = block_batch(brng, p, Linj, Aall_d, Qall_d, Yall_d, Xc, Float64.(dat.Yc), N)
+    # DAGGER: as fit_cnn, batches of all rollout rows (kept by the deviation rule), their own stream
+    drng = Xoshiro(seed + 5813)
+    dpen(p, A, Q, Y) = T(CDAG_RHO) * head_crps(dag_bd(p), out(p, A, Q) .- Y)
+    dbatch(R) = (c = rand(drng, 1:R.n, CST.batch); (R.A_d[:, :, c], R.Q_d[:, c], R.Y_d[:, c]))
     upd, cur = 0, T(lr)
     while upd < nupd
         idxs = shuffle(rng, 1:N)
@@ -721,6 +740,9 @@ function refit_cnn(C, lr, wd, seed, hist, nupd; Linj = nothing)
                 if CBLOCK
                     bb = bblock(ps)
                     Zygote.gradient(p -> loss(p, Ab, Qb, Yb) + bpen(p, bb...), ps)[1]
+                elseif DAG
+                    db = dbatch(DAGALL)
+                    Zygote.gradient(p -> loss(p, Ab, Qb, Yb) + dpen(p, db...), ps)[1]
                 else
                     Zygote.gradient(p -> loss(p, Ab, Qb, Yb), ps)[1]
                 end
@@ -1393,6 +1415,13 @@ for C in CHS, lr in LRS, wd in CWDS, seed in CSEEDS
             r.val_half_sse, ls1_sse, join((@sprintf("%.2f", x) for x in r.ho_ratio1), " "))
     @printf("     val CRPS, diagonal Sigma refit %.4f (LS %.4f) | own head's sd / val rms %s\n", r.crps_refit, LS_CRPS,
             join((@sprintf("%.3f", x) for x in r.head_ratio), " "))
+    if DAG
+        @printf("     DAGGER (stop %s, scale %s): record val loss %.4f | rho x rollout val CRPS %.4f (rho %g, %d rollout val rows)%s
+",
+                CDAG_STOP, CDAG_SCALE, r.val_loss - r.dag_vstop, r.dag_val, CDAG_RHO, DAGVA.n,
+                haskey(r.ps, :droll) ? " | rollout sds / head sds " * join((@sprintf("%.2f", x) for x in exp.(r.ps.droll.bd .- r.ps.head.bd)), " ") : "")
+        dag_resid_print("stage 1", Float64.(first(mkmodel(C)(modelin(lagtensor(DAGD.Z[:, DAGALL.sel])...), r.ps.net, r.st))))
+    end
     @printf("     %.2f ms per update (including validations and scoring)\n", 1e3 * (time() - t0) / r.updates)
     # the validation curve at checkpoints, and the last iterate
     cps = [u for u in (1_000, 5_000, 10_000, 20_000, 50_000, 100_000, 150_000, 200_000, 300_000) if u <= r.updates]
@@ -1427,6 +1456,19 @@ for C in CHS, lr in LRS, wd in CWDS, seed in CSEEDS
                                                                           half_sse_1_10 = sse10, ho_ratio1 = ho3)))
         @printf("     refit on 1-10 TU (%d updates, %.1f min): 0.5 SSE on 1-10 TU %.4f | 10-100 TU rms / LinReg1 %s\n",
                 CREFIT_UPD === :last ? r.updates : r.best_update, (time() - t1) / 60, sse10, join((@sprintf("%.2f", x) for x in ho3), " "))
+        if DAG
+            # the refitted network on every kept rollout row: the residual's mean by lead (‰ of the level per step), and
+            # the skip alone's for comparison
+            yr = Float64.(first(model3(modelin(lagtensor(DAGD.Z[:, DAGALL.sel])...), ps3.net, st3)))
+            ld = DAGD.lead[DAGALL.sel]
+            for (a, b) in ((1, 50), (51, 100), (101, 200))
+                s = findall(l -> a <= l <= b, ld)
+                isempty(s) && continue
+                @printf("     DAGGER rollout residual, leads %3d-%3d, mean ‰ of level/step: refit %s | skip alone %s\n", a, b,
+                        join((@sprintf("%+.3f", x) for x in 1e3 .* vec(mean((DAGALL.Y[:, s] .- yr[:, s]) .* so; dims = 2)) ./ DAGD.lev), " "),
+                        join((@sprintf("%+.3f", x) for x in 1e3 .* vec(mean(DAGALL.Y[:, s] .* so .+ mo; dims = 2)) ./ DAGD.lev), " "))
+            end
+        end
         if r.noisy !== nothing
             # the Σ this network deploys: its residual on all 1-10 TU rows under the injected noise, about zero
             # (4 draws); S_deploy / Σ_inj -> 1 is the outer loop's fixed point. INNOISE = head: the refitted
@@ -1455,13 +1497,14 @@ out_dir = joinpath(TO_folder, COUT)
 mkpath(out_dir)
 jldsave(joinpath(out_dir, "fits.jld2"); res, ls_val, ls_sse, ls_ho, ls_crps = LS_CRPS, settings = CST, K, D, feat = FEAT, cfg,
         loss = CLOSS, input = CINPUT, seq = CSEQ, act = CACT, innoise = CINN, innoise_sigma = CINN_SRC, arch = CARCH,
-        block_k = CBK, block_lambda = CBL)
+        block_k = CBK, block_lambda = CBL, dagger = dagger_meta())
 if CREFIT
     # least squares on the same regressor and all of 1-10 TU (at h = 5: LinReg1), in the same raw units
     Cls10 = Float64.(dat.Xc)' \ Float64.(dat.Yc)'
     jldsave(joinpath(out_dir, "pred.jld2"); cols, pred1, pred3, predls = rawq(Cls10' * Xr64), seeds = CSEEDS,
             wd = only(CWDS), n_channels = only(CHS), loss = CLOSS, head = CHEAD, h = cfg.h, K, D, feat = FEAT,
             input = CINPUT, seq = CSEQ, act = CACT, scaling, arch = CARCH, block_k = CBK, block_lambda = CBL,
+            dagger = dagger_meta(),
             # INNOISE: the Σ each seed's network deploys (standardised target units; `run_sigma` and the export
             # read it) and the Σ it was trained with; INNOISE = head: both the refitted head's, and S_noisy the residual
             # under it
