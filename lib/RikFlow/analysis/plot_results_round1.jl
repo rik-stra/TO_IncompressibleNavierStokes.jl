@@ -452,10 +452,10 @@ const S4_SPREAD = (("LinReg1_nt", "D6_LinReg1_nt", "TO_LRS/LinReg1_nt", to_color
                    ("LinReg7", "D6_LinReg7", "TO_LRS/LinReg7", COL["LinReg7"], :dash, :rect),
                    ("LinReg7_CNN_crps_nt_headcorr", "D6_LinReg7_CNN_crps_nt_headcorr",
                     "TO_LSTM/step3/closures/LinReg7_CNN_crps_nt_headcorr", to_color("#CC79A7"), :solid, :utriangle))
-const S4_NAME = Dict("LinReg1_nt" => "unregularized baseline trained with its noise",
-                     "LinReg1_nt_CNN_crps_nt_head" => "+ CNN, learned head",
-                     "LinReg7" => "regularized baseline",
-                     "LinReg7_CNN_crps_nt_headcorr" => "+ CNN, learned head, refitted correlation")
+const S4_NAME = Dict("LinReg1_nt" => "noise-trained mean model, λ = 0",
+                     "LinReg1_nt_CNN_crps_nt_head" => "+ nonlinear term, independent draws",
+                     "LinReg7" => "regularized baseline, λ = 1",
+                     "LinReg7_CNN_crps_nt_headcorr" => "+ nonlinear term, refitted corr.")
 # LinReg7 reaches 0.28 at short leads (ylo 0.25); four names in two rows, one per skip (nbanks 2)
 fig_s4_spread() = spread_figure(S4_SPREAD, S4_NAME, "results_s4_spread.pdf"; tag = "s4", ylo = 0.25, nbanks = 2)
 

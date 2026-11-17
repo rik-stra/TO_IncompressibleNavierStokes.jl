@@ -151,6 +151,8 @@ const CELLS = [
     (hist_len =  5, lambda = 0.03, lambda_scaling = :paper3),   # LinReg14
     (hist_len =  5, lambda = 0.1,  lambda_scaling = :paper3),   # LinReg15
     (hist_len =  5, lambda = 0.3,  lambda_scaling = :paper3),   # LinReg16
+    # --- appended 2026-11-17: paper 4's ridge front, the gap between 1 and 10 (Rik) -------------
+    (hist_len =  5, lambda = 3.0),     # LinReg17
 ]
 
 """
