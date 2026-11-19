@@ -227,6 +227,14 @@ The linear-regression closure (M0): a level prediction `q^n = scale_output(c [x;
     with `μ_η = mean(stoch_distr)`. The innovation `ξ`, not `η`, is what is drawn (plan §5 D2): the
     closure knows its own past draws. `η` enters exactly where the white draw does.
 
+  * **ARMA(p, 1) (optional, 2026-11-19; `lrs_ar_variant.jl <src> 21a`):** the AR keys plus `"ar_theta"`
+    (`n_qoi` diagonal MA(1) coefficients, `|θ| < 1`),
+
+        z_n = Σ_{k=1..p} φ_k ⊙ z_{n-k} + ξ_n + θ ⊙ ξ_{n-1},   ξ_n ~ N(0, Σ_ξ),
+
+    the same single `ξ` draw per step (so the member's stream is the AR closure's). A file without
+    `ar_theta` takes the AR code path unchanged, bit for bit.
+
   * **Power-law scale (optional, step 2, 2026-10-07; `ts_scale.jl`):** when the file carries
     `"scale_beta"`, `"scale_qref"`, `"scale_qclip"` (`n_qoi × 2`) and `"scale_sigma_eps"`,
 
@@ -267,6 +275,19 @@ is skipped. **Fallback:** if fewer than `p` lags got filled that way (warm-up sh
 `hist_len + p`, or no history at all), the whole state is replaced at the first prediction by an
 approximately stationary draw: `AR_BURNIN` steps of the recursion from zero with fresh `ξ` draws.
 This consumes `rng`, only in the AR path, and never in the D6 configuration (`nwarm = 100 ≫ h + p`).
+
+**ARMA warm start (MA term).** The first draw also needs `ξ_n`, the innovation of the last replayed
+step, which the record does not give. The realised residual is pushed on EVERY replayed step whose
+history is full (not only the last `p`), and once `p` lags are in, each push updates per QoI the
+conditional mean `m` and variance `v σ²` of that step's innovation given the residuals so far (a
+Kalman filter in unit innovation variance, started at `ξ ~ N(0, σ²)`; no `rng`):
+
+    e = z_t − Σ_k φ_k z_{t-k} − θ m,   F = θ² v + 1,   m ← e / F,   v ← θ² v / F,
+
+and `m` is the state's `ξ`. Once `v` is small this is the inverse filter `ξ_t = z_t − Σ φ_k z_{t-k} −
+θ ξ_{t-1}`; unlike it, it stays bounded when `|θ|` is near 1. The first draw uses `m` as `ξ_n` and
+leaves out the variance `θ² v σ²` that is left (`v` after the D6 warm-up: printed by the builder's
+deployment check). The fallback also zeroes `ξ`.
 
 # Turbulence gate
 
@@ -378,13 +399,18 @@ The optional AR(p) residual of a `LinReg` file: `nothing` when the file has no `
 (every pre-2026-09-28 file), else `(; phi, xi_distr, mu_eta, z, nz)` with `z` the `n × p` state
 (column 1 newest) and `nz[]` how many lags were filled from data. Refuses a non-stationary or
 malformed AR rather than deploying it.
+
+With an `"ar_theta"` key (ARMA(p, 1), 2026-11-19) the state also carries `theta` (`n`), `xi` (the last
+innovation, or its warm-start estimate `m`) and `xiv` (the warm start's `v`, unit innovation variance);
+`|θ| < 1` and finite, else refused.
 """
 function load_ar_residual(file_name, stoch_distr)
-    has_phi, has_sig = jldopen(file_name, "r") do f
-        haskey(f, "ar_phi"), haskey(f, "ar_sigma_xi")
+    has_phi, has_sig, has_th = jldopen(file_name, "r") do f
+        haskey(f, "ar_phi"), haskey(f, "ar_sigma_xi"), haskey(f, "ar_theta")
     end
     if !has_phi
         has_sig && error("$file_name has ar_sigma_xi but no ar_phi")
+        has_th && error("$file_name has ar_theta but no ar_phi")
         return nothing
     end
     has_sig || error("$file_name has ar_phi but no ar_sigma_xi")
@@ -397,12 +423,20 @@ function load_ar_residual(file_name, stoch_distr)
     ar_stationary(phi) || error("$file_name: AR coefficients $phi are not stationary")
     size(S) == (n, n) || error("ar_sigma_xi is $(size(S)), expected ($n, $n)")
     xi_distr = MvNormal(zeros(n), Matrix{Float64}(Symmetric(Matrix{Float64}(S))))
-    return (; phi, xi_distr, mu_eta = Vector{Float64}(mean(stoch_distr)), z = zeros(n, p),
-            nz = zeros(Int))
+    has_th || return (; phi, xi_distr, mu_eta = Vector{Float64}(mean(stoch_distr)), z = zeros(n, p),
+                      nz = zeros(Int))
+    theta = vec(Matrix{Float64}(reshape(load(file_name, "ar_theta"), :, 1)))
+    length(theta) == n || error("ar_theta has $(length(theta)) entries, expected $n")
+    all(isfinite, theta) && all(<(1), abs.(theta)) || error("$file_name: MA coefficients $theta need |θ| < 1")
+    return (; phi, xi_distr, mu_eta = Vector{Float64}(mean(stoch_distr)), z = zeros(n, p), nz = zeros(Int),
+            theta, xi = zeros(n), xiv = ones(n))
 end
 
 "AR order of a `LinReg`'s residual; 0 = white."
 ar_order(m::LinReg) = isnothing(m.ar) ? 0 : size(m.ar.phi, 1)
+
+"MA order of a `LinReg`'s residual: 1 for an ARMA(p, 1) file (`ar_theta`), else 0."
+ma_order(m::LinReg) = isnothing(m.ar) || isnothing(ar_theta(m.ar)) ? 0 : 1
 
 "One step of the AR recursion: draw ξ, advance the state (`ar_advance!`, ts_noise.jl), return the new `z`."
 function ar_step!(ar, rng)
@@ -429,6 +463,7 @@ function draw_eta(m::LinReg, q_star = nothing)
     p = size(ar.z, 2)
     if ar.nz[] < p            # fallback: approximately stationary state (see the docstring)
         ar.z .= 0
+        isnothing(ar_theta(ar)) || (ar.xi .= 0)
         for _ in 1:AR_BURNIN
             ar_step!(ar, m.rng)
         end
@@ -477,6 +512,13 @@ function ar_warm_residual!(m::LinReg, q_star, dQ)
     zw = lev .- mu .- ar.mu_eta
     sc = m.scale
     isnothing(sc) || (zw = zw ./ powerlaw_factor(vec(Array(q_star)), sc.beta, sc.qref, sc.qclip))
+    th = ar_theta(ar)
+    if !isnothing(th) && ar.nz[] == size(ar.z, 2)     # ARMA: filter ξ once p data lags are in (docstring)
+        e = zw .- vec(sum(ar.phi' .* ar.z; dims = 2)) .- th .* ar.xi
+        F = th .^ 2 .* ar.xiv .+ 1
+        ar.xi .= e ./ F
+        ar.xiv .= th .^ 2 .* ar.xiv ./ F
+    end
     ar_push!(ar, zw)
     ar.nz[] = min(ar.nz[] + 1, size(ar.z, 2))
     return ar
@@ -506,10 +548,11 @@ function get_next_item_timeseries(time_series_method::LinReg, q_star)
             time_series_method.counter[] += 1
             last_replay = time_series_method.counter[] == nspin
             dQ = time_series_method.spinnup_data[1:n_qoi, time_series_method.counter[]]
-            # AR warm start: the last p replayed steps whose history is full (see the docstring)
+            # AR warm start: the last p replayed steps whose history is full; ARMA: every such step (docstring)
             if !isnothing(time_series_method.ar)
                 j = time_series_method.counter[]
-                if j > nspin - ar_order(time_series_method) && j > size(time_series_method.q_hist, 2)
+                nlast = ma_order(time_series_method) == 0 ? ar_order(time_series_method) : nspin
+                if j > nspin - nlast && j > size(time_series_method.q_hist, 2)
                     ar_warm_residual!(time_series_method, q_star, dQ)
                 end
             end

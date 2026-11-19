@@ -8,6 +8,9 @@
 # keeps its RNG stream. `LinReg`'s AR code was moved here unchanged, so its draws are bit-identical
 # to before the move.
 #
+# 2026-11-19: an optional MA(1) term (ARMA(p, 1), `LinReg` files with an `ar_theta` key); a state without
+# `theta` follows the AR code path unchanged.
+#
 # Stdlib only, like the rest of the `ts_*` layer.
 
 "Steps of the AR recursion from zero used as the stationary-draw fallback (see `LinReg`, `StochLSTM`)."
@@ -29,15 +32,27 @@ function ar_push!(ar, znew)
     return ar
 end
 
+"The diagonal MA(1) coefficients `θ` of an ARMA state, or `nothing` (a pure AR state, e.g. `ar_state`'s)."
+ar_theta(ar) = hasproperty(ar, :theta) ? ar.theta : nothing
+
 """
     ar_advance!(ar, xi)
 
 One step of the diagonal AR recursion from a given innovation, `z_n = ξ_n + Σ_k φ_k ⊙ z_{n-k}`:
 advances the state `ar` (`phi`, `p × n`; `z`, `n × p`, column 1 newest) and returns `z_n`. The caller
 draws `ξ_n`.
+
+ARMA(p, 1) (2026-11-19; a state that carries `theta`, only `LinReg`'s `load_ar_residual` makes one):
+`z_n = ξ_n + Σ_k φ_k ⊙ z_{n-k} + θ ⊙ ξ_{n-1}`, with `ξ_{n-1}` the state's `xi`, which then becomes `ξ_n`.
+A pure AR state takes the old line only, so its arithmetic is unchanged bit for bit.
 """
 function ar_advance!(ar, xi)
     znew = xi .+ vec(sum(ar.phi' .* ar.z; dims = 2))
+    th = ar_theta(ar)
+    if !isnothing(th)
+        znew = znew .+ th .* ar.xi
+        ar.xi .= xi
+    end
     ar_push!(ar, znew)
     return znew
 end
