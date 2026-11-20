@@ -4065,3 +4065,80 @@ LinReg1_nt's) → no coupled runs.**
 - cond(X'X) 3.4e12 (LinReg1), 6.6e10 (A), 3.7e10 (B).
 - The response formula √((noisy/fitted)² − 1) equals the gain for a clean-residual Σ (LinReg1, A, B). For LinReg1_nt's
   self-consistent Σ it gives 0.20; the 0.66 / 0.76 quoted for LinReg1_nt is the gain.
+
+## 41. ARMA(2,1) noise fitted to the residual ACF over 100 lags, on LinReg7 and LinReg^E (2026-11-19/20, laptop + Snellius; Rik asked)
+
+Card `analysis/cards/arma21.md`: decisions, expectation written before the runs, every job. Rik: "evaluate an ARMA(2,1) based
+closure online on the regularized base line and the linregE mean model. Obviously it needs to be trained on the ACF over 100
+lags". Per QoI (1 − φ1 B − φ2 B²) z = (1 + θ B) ξ, least squares on the residual ACF at lags 1–100 (1–10 TU), AR part under
+the AR(2) rule, **θ ≤ 0, poles ≤ 0.9999, Kalman-mean warm start** (Rik's D1–D3); Σ_ξ = D R D as the AR(2)'s. Code `b658def3`
+(`tools/arma_fit.jl`, `lrs_ar_variant.jl <src> 21a`, src `ar_theta`, tests V104). A1 `LinReg7_arma21` (partner
+`LinReg7_ar2n`): full hindcast + 5 long runs; A2 `Splice1_E0x7_arma21` (partner `Splice1_E0x7_ar2n`): 5 long runs only (D4).
+
+**Offline (fits as built).** LinReg7: Z[0,6], Z[16,32] and E[16,32] get a fast pole plus a slow one nearly cancelled by θ (poles
+0.955/0.654, 0.966/0.669, 0.971/0.724; θ −0.90, −0.92, −0.96): max |ACF error| on lags 1–20 0.065 / 0.053 / 0.109 against the
+AR(2)'s 0.156 / 0.164 / 0.082. Z[7,15] gets a near-unit pole 0.993 with θ −0.989 (lags 1–20 error 0.140 vs 0.046); E[0,6] and
+E[7,15] θ = 0 (= the AR(2) on 100 lags). Kernel-weighted power / data: 0.89 0.97 0.89 0.92 1.07 0.95 (AR(2) 0.78 0.97 0.79 0.92
+1.19 0.81). ⚠️ The offline check that motivated the request used local fits in the middle band; the global fit is above.
+LinReg^E: white in the five λ = 0 bands (Z[0,6] a pole 0.997 cancelled by θ −0.9999, E[16,32] 0.791 / −0.783), E[0,6] the
+deployed AR(2). Deployment check PASS on both (200 000 draws: ACF lags 1–100 within 0.017, variance within 1.4 %).
+
+**Checks.** Smoke PASS (job 29475246). Training hindcast A1 (29472616): no defect (spread–skill ≤ 0.5 TU 1.02–1.13 × the
+partner's).
+
+**A1, full hindcast (job 29475569; 90 ICs × 10, policy A, no member diverged), paired:**
+
+| A1 `LinReg7_arma21` against | CRPS_0.5 | CRPS_3 | e_0.5 | calibrated | S | C |
+|---|---|---|---|---|---|---|
+| partner `LinReg7_ar2n` | **+2.6 % [+0.6, +4.6], worse** | +1.2 % [+0.1, +2.4], worse | +3.2 % [+1.0, +5.2], worse | 33 vs 36, −3 [−6, +2] n.r. | fail | fail |
+| LinReg1 | +8.7 % [+1.6, +15.9], worse | +6.8 % [+4.0, +9.8] | +10.1 % [+1.6, +18.6] | 33 vs 28, +5 [−1, +11] n.r. | fail | fail (upper +15.9 %) |
+| LinReg7 | −8.8 % [−13.1, −4.6], better | +2.1 % n.r. | +0.6 % n.r. | 33 vs 5, +28 [+17, +32] | pass | pass |
+
+CRPS_0.5 = 0.2399 (partner 0.2338, LinReg1 0.2208). Per band vs the partner every band is worse, most in Z[0,6] (+0.012) and
+E[0,6] (+0.010; its noise is the partner's own, so this comes through the coupling). The partner against LinReg1 reproduces
+§26 (+5.9 % [+0.0, +12.3], 36 vs 28). Spread / error against the partner (`train_hindcast.jl --full`): at lead 25 spread
+0.91–1.00, error 0.96–1.00; over ≤ 0.5 TU spread 1.07–1.08 (E[0,6] 1.00) and error 1.02–1.06; over 0.5–3 TU spread
+1.02–1.09 and error 1.01–1.03; r at lead 1000 1.24–1.29 against the partner's 1.13–1.21, so the three cells lost are
+long-lead ones. Gate: 1107 of 1 080 000 forecast steps (0.10 %), 26
+members, 21 ICs, first at lead 247 (partner 350, 14, 10); none in leads ≤ 200.
+
+**Long runs (5 × 100 TU, every run stable; `longrun_stats.jl`):**
+
+| closure | b (single runs) | D pooled (single) | ratio | CRPS_100 | e_100 | gate (long runs) |
+|---|---|---|---|---|---|---|
+| A1 `LinReg7_arma21` | −6.8 [−8.7, −5.2] | 0.88 (0.61–1.22) | 1.30 | 0.425 | 0.739 | 202 of 199 500 (0.10 %), 3 runs |
+| `LinReg7_ar2n` | −6.2 [−7.3, −4.1] | 0.84 (0.55–1.07) | 1.24 | 0.419 | 0.736 | 115 (0.06 %), 3 runs |
+| A2 `Splice1_E0x7_arma21` | −5.3 [−6.9, −2.9] | 0.60 (0.37–0.83) | 1.16 | 0.359 | 0.655 | 8 (0.004 %), 1 run |
+| `Splice1_E0x7_ar2n` | −5.6 [−7.3, −3.1] | 0.62 (0.43–0.78) | 1.31 | 0.360 | 0.653 | 101 (0.05 %), 4 runs |
+| LinReg7 | −4.9 [−6.4, −4.1] | 0.65 (0.54–0.91) | 0.99 | 0.386 | 0.691 | — |
+
+KS guard: passes for both, against the partner and against LinReg7 (ranges overlap).
+
+**Verdicts (paired, against the AR(2) partner).**
+- **A1 does not improve on its partner: it is resolved worse on CRPS_0.5, CRPS_3 and e_0.5**, the calibrated count is not
+  resolved (−3), and the long runs are the partner's (D 0.88 inside its range; b −6.8 vs −6.2 %, CRPS_100 0.425 vs 0.419,
+  e_100 0.739 vs 0.736). Against LinReg1
+  it does not improve (S, C fail); against LinReg7 it does (S, C pass), as its partner does. Expectation on the card was "no
+  resolved change in CRPS_0.5": refuted, in the worse direction.
+- **A2 (long runs only) equals its partner**: D 0.60 vs 0.62 inside each other's range; b −5.3 vs −5.6 %, CRPS_100 0.359 vs
+  0.360, e_100 0.655 vs 0.653.
+  Its long-run ratio is lower (1.16 vs 1.31; five members, descriptive) and the gate fires on fewer steps (8 vs 101).
+  No hindcast was run (D4).
+
+**Trade-off plane (CRPS_0.5 vs summed KS D; ridge front λ = 0 … 3).** A1 at (0.2399, 0.88) sits behind the front with its
+partner (0.2338, 0.84): λ = 1e-4 (0.2229; D 0.81, single 0.55–0.95) and λ = 1e-2 (0.2332; 0.71, 0.56–0.94) are better on
+CRPS_0.5 with D no different (0.88 inside their ranges); against λ = 0.1, 1 and 3 it is beyond (better CRPS_0.5, D inside their
+ranges); against λ = 0.3 it trades (better CRPS_0.5, D 0.88 outside 0.43–0.82). On the plane A1 lies behind its own partner
+(worse CRPS_0.5, D no different). A2 has no CRPS_0.5; on D it is its partner's point (beyond λ = 0 as the finalist, if its
+hindcast equals the partner's as predicted; not measured).
+
+**Reading.** Fitting 100 lags gives the noise the slow tails of the residual ACF, and the deployed noise reproduces them
+exactly, but the coupled closure does not benefit: the extra low-frequency power widens the ensemble (by about 8 % from lead
+~100 on) and moves its mean further from the truth, so the short-lead score is worse and the long runs do not change. On LinReg^E, whose
+residual is white outside E[0,6], the ARMA changes nothing.
+
+**Reproduce:** `lrs_ar_variant.jl LinReg7 21a` / `Splice1_E0x7 21a` (`--project=.`); `score_d6.jl --compare
+exp_square_HIT/output/D6_LinReg7_arma21 <partner | analysis/output/D6_LinReg1 | exp_square_HIT/output/D6_LinReg7>`;
+`train_hindcast.jl [--full] LinReg7_ar2n LinReg7_arma21`; `longrun_stats.jl LinReg7_arma21 LinReg7_ar2n Splice1_E0x7_arma21
+Splice1_E0x7_ar2n LinReg7 LinReg1`; `gate_census.jl LinReg7_arma21 LinReg7_ar2n Splice1_E0x7_arma21 Splice1_E0x7_ar2n` (all
+`--project=analysis`, from `lib/RikFlow`).

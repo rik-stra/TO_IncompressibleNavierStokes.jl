@@ -170,3 +170,46 @@ A2 `2b1ca071…eadba3`. Source keys identical (asserted), + `ar_phi`, `ar_theta`
   exact-ACF recovery, the box, the candidates).
 
 ## Post hoc
+
+- **2026-11-19, code and artefacts** (Rik: "You commit + push"; "Yes, go ahead" for Snellius): code committed `b658def3`
+  (the seven ARMA files) and pushed. Snellius checkout fast-forwarded from `6bf53ed8` to `b658def3`. Its four modified tracked files
+  (`4_setup_search.jl`, `d6_lib.jl`, `run_d6.jl`, `src/time_series_methods.jl`) were byte-identical to committed versions and were reset first.
+  Its untracked `run_d6_train_hn.sh`, which differs from the committed one only in a comment, was moved aside as `….local_2026-11-11`.
+  Both artefact folders copied; sha256 of `LinReg.jld2` and `parameters.jld2` equal on the laptop and Snellius.
+- **2026-11-19, submitted** (Rik: "Yes, run them"; "dont chain, just start both"), gpu_a100 at `b658def3`: smoke of both closures
+  `tools/smoke_d6.jl` (`D6_CLOSURE=lrs`, `D6_SMOKE_LEAD=20`) **job 29472579**; A1 training hindcast
+  `run_d6_train.sh LinReg7_arma21` **job 29472616** (first submitted as 29472580 chained on the smoke; cancelled before it ran
+  and resubmitted unchained). ⚠️ Snellius home at 98.0 % of its quota before submission: production needs space first.
+- **2026-11-19, smoke PASS (job 29475246)**, both closures: keys, shapes, finiteness, no velocity fields, warm-up dQ
+  bit-identical, gate 0/20, `ou_advance` wired through. (The first attempt, 29472579, stopped at once because the
+  throwaway `output/D6_smoke` held a LinReg1 member from September. That folder was moved aside as `D6_smoke_old_LinReg1`, and
+  each closure's smoke now has its own folder `D6_smoke_<name>`.) Cosmetic: `run_d6.jl` prints "AR(2) residual, phi = …"
+  without θ. The file's θ is used, as V104 and the deployment check show.
+- **2026-11-19, A1 training hindcast (job 29472616): no defect.** 50 of 50 members, 18:40, 19.9 s/member; copied to the
+  laptop with the partner's `D6train_LinReg7_ar2n` (Rik: "Yes, copy them"; sha256 of all 100 files equal).
+  `train_hindcast.jl LinReg7_ar2n LinReg7_arma21`: no member diverged; gate 63 of 60 000 forecast steps in 2 members
+  (partner 22 in 1). Spread–skill ≤ 0.5 TU, ARMA vs partner: 0.83 / 0.73 (Z[0,6]), 0.63 / 0.62, 0.92 / 0.83, 0.93 / 0.84,
+  0.94 / 0.87, 0.93 / 0.86; ratio to the partner 1.13 1.02 1.10 1.11 1.08 1.08 (defect only beyond a factor 2). 0.5–3 TU 1.12–1.34
+  (partner 1.12–1.26). Spread / partner's ≤ 0.5 TU 1.08 (0.99 in E[0,6]), error / partner's 0.96–1.00; bias at 2.5 TU
+  +2.6 % (partner +4.5 %). In-sample, never quoted. (The script's below-range table then stopped on a missing
+  `LinReg1_pl` model on the laptop; not part of the rule.)
+- **2026-11-19, production submitted** (Rik: "Submit now"; Snellius home 98.0 % of quota at submission), gpu_a100 at `b658def3`:
+  A1 full packed hindcast `D6_OUT=$PWD/output/D6_LinReg7_arma21 D6_CLOSURE=lrs D6_MODEL=…/LinReg7_arma21/LinReg.jld2 sbatch
+  batch_scripts/run_d6_packed.sh` → **job 29475569** (10 tasks); long runs `sbatch -t 00:30:00 batch_scripts/run_online.sh
+  lrsdeploy <name> <r>`, r = 1…5: A1 **29475571–29475575**, A2 **29475577, 29475579–29475582**.
+- **2026-11-20, all production jobs COMPLETED** (hindcast tasks 31–35 min, long runs 11–12 min, every log "Finished after 40000
+  time steps", no errors). Copied to the laptop (Rik: "Yes, copy all"): `out/D6_LinReg7_arma21`, the partner's
+  `out/D6_LinReg7_ar2n` (900 files each) and the ten long runs; sha256 equal per file (1810 files). The long runs were then
+  stripped of their velocity fields (`strip_fields.jl`, 2.83 GB freed). Snellius home at 99.5 % after the runs.
+- **2026-11-20, SCORED** (`results_LSTMS.md` §41; logs in the session scratchpad):
+  - **A1 vs LinReg7_ar2n: does not improve; resolved WORSE**: CRPS_0.5 +2.6 % [+0.6, +4.6], CRPS_3 +1.2 % [+0.1, +2.4], e_0.5
+    +3.2 % [+1.0, +5.2]; calibrated 33 vs 36 (−3 [−6, +2], n.r.); long runs the partner's (D 0.88, 0.61–1.22, vs 0.84,
+    0.55–1.07; b −6.8 vs −6.2 %; CRPS_100 0.425 vs 0.419). Against the expectation above ("no resolved change in
+    CRPS_0.5"): refuted, in the worse direction. Over ≤ 0.5 TU spread 7–8 % wider (E[0,6] 0.3 %) and mean error 2–6 % larger; r at lead 1000
+    1.24–1.29 vs 1.13–1.21.
+  - A1 vs LinReg1: does not improve (+8.7 % [+1.6, +15.9]; 33 vs 28 n.r.). Vs LinReg7: improves (−8.8 %, 33 vs 5), as the
+    partner. KS guard passes (vs partner, vs LinReg7).
+  - **A2 (long runs only) = its partner**: D 0.60 (0.37–0.83) vs 0.62 (0.43–0.78), b −5.3 vs −5.6 %, CRPS_100 0.359 vs 0.360;
+    ratio 1.16 vs 1.31; gate 8 vs 101 of 199 500 steps. As expected.
+  - Trade-off plane: A1 (0.2399, D 0.88) behind the front and behind its partner; A2 on D at its partner's point (its
+    CRPS_0.5 not measured).
