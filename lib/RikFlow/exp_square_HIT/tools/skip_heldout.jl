@@ -65,9 +65,14 @@ function build_s1(skip, fr; io = stdout, report_only = false)
     ec = maximum(abs, f0.Ct' .- c0) / maximum(abs, c0)
     eS = maximum(abs, f0.Sig .- Matrix(cov(sd0))) / maximum(diag(Matrix(cov(sd0))))
     em = maximum(abs, f0.mu .- mean(sd0))
-    @printf(io, "  %s: %s; own rows %d-%d reproduce c (rel. %.1e), Σ (rel. %.1e), μ (abs. %.1e)\n", skip, recipe,
-            first(own), last(own), ec, eS, em)
-    ec < 1e-8 && eS < 1e-6 && em < 1e-6 || error("the recipe does not reproduce $skip on its own rows")
+    # an ill-conditioned closed form (LinReg1_nt: λ = 0, coefficients up to ~1e4) reproduces c only to the BLAS's
+    # rounding (Snellius, 2026-11-27: 2.6e-5, its predictions 6.3e-6 of the residual sd, Σ 1.7e-12: Σ moves only at
+    # second order about the optimum; the desktop's c below 1e-8); then its predictions on those rows must agree to
+    # 1e-4 of the largest residual sd instead
+    ep = maximum(abs, f0.d.Xs * (f0.Ct .- c0')) / maximum(std(f0.d.Ys .- f0.d.Xs * c0'; dims = 1))
+    @printf(io, "  %s: %s; own rows %d-%d reproduce c (rel. %.1e; its predictions rel. %.1e of the residual sd), Σ (rel. %.1e), μ (abs. %.1e)\n",
+            skip, recipe, first(own), last(own), ec, ep, eS, em)
+    (ec < 1e-8 || ep < 1e-4) && eS < 1e-6 && em < 1e-6 || error("the recipe does not reproduce $skip on its own rows")
     # the refit on the stage-1 rows
     f = recipe_fit(m, fr; lam, noise, Sig0)
     println(io, "\n==== $dst: $skip's recipe refitted on rows $(first(fr))-$(last(fr)) ",

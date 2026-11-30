@@ -12,7 +12,8 @@
 #   - `q` and `dQ` are finite;
 #   - the gate fired nowhere after the warm-up (`gate_census`, as `run_d6.jl` counts it; on HIT any
 #     firing is an alarm, #65);
-#   - the file records the fit dir's own StochLSTM_seed1.jld2.
+#   - the file records the fit dir's own deployed file: StochLSTM_seed1.jld2, else its only
+#     StochLSTM_seed<s>.jld2 (smoke_online_lstm.sh deploys it with RIKFLOW_DEPLOY_SEED = s).
 # Exits 1 if any check fails. ⚠️ Not a measurement: 100 forecast steps, one replica (#44).
 
 using JLD2
@@ -28,6 +29,13 @@ const EXP = dirname(@__DIR__)
 track_file = get(ENV, "RIKFLOW_TRACK_FILE",
                  joinpath(EXP, "output", "data_track_dns512_les64_Re2000.0_tsim100.0_f64_lmwray3.jld2"))
 dQ_rec = load(track_file, "data_track").dQ
+
+function deployed_file(fitdir)
+    f1 = joinpath(fitdir, "StochLSTM_seed1.jld2")
+    isfile(f1) && return f1
+    fs = filter(f -> occursin(r"^StochLSTM_seed\d+\.jld2$", f), readdir(fitdir))
+    return length(fs) == 1 ? joinpath(fitdir, only(fs)) : ""
+end
 
 failures = String[]
 for fit in fits
@@ -54,8 +62,8 @@ for fit in fits
          size(dQ, 2) >= nwarm && view(dQ, :, 1:nwarm) == view(dQ_rec, :, 1:nwarm)),
         ("q and dQ finite", all(isfinite, d.q) && all(isfinite, dQ)),
         ("gate fired $(gc.nfired) / $(gc.nsteps) after the warm-up", gc.nfired == 0),
-        ("model_file is the fit dir's", isfile(model_file) &&
-         realpath(model_file) == realpath(joinpath(fitdir, "StochLSTM_seed1.jld2"))),
+        ("model_file is the fit dir's", (df = deployed_file(fitdir); !isempty(df) && isfile(model_file) &&
+         realpath(model_file) == realpath(df))),
     ]
     for (what, ok) in checks
         println(ok ? "  ok   " : "  🔴   ", rpad(name, 22), what)

@@ -37,7 +37,10 @@
 #            refitted head's Σ, the noise it trained with -- for the CRPS diagonal: the head as trained (k1b, k2b).
 #   headcorrnt  a noise-trained CRPS run in head mode (2026-11-06, step 4): the learned sds (the refitted
 #            head) with the correlation of `S_noisy`, its 1-10 TU residual under its own (diagonal) window
-#            noise, about zero (k1a, k2a; the noise-trained analogue of headcorr).
+#            noise, about zero (k1a, k2a; the noise-trained analogue of headcorr). Also an energy-score run in head
+#            mode (LOSS = es; card stage1_retrain.md, the correlated nonlinear terms (i), (ii)): the sds of its learned
+#            L L' with the correlation of `S_noisy` (under the history noise it trained with: full, or with
+#            INNOISE_DIAG its sds only).
 #   gen      step 5 (2026-11-06; paper Eq. stochastic net, card analysis/cards/step5.md): a STOCHASTIC SKIP NETWORK
 #            (cnn_mean_fit.jl, RIKFLOW_CNN_LOSS = crps_gen; skip=<LinReg> required, the one it was trained on):
 #            emission = :generator, the noise skip L (the refitted network's) in `LR`, bd = 0, nothing added after.
@@ -83,12 +86,13 @@ const XINN = get(P, "innoise", :none)
 const XNT = XINN !== :none                           # a noise-trained run
 XNT == (XNOISE in XNT_MODES) || error(XNT ? "$XRUN is noise-trained: export it with noise $(join(XNT_MODES, " or "))" :
                                             "noise $XNOISE is for a noise-trained run; $XRUN is not")
-XNOISE == "headcorrnt" && !(XINN === :head && P["loss"] === :crps) &&
-    error("headcorrnt is for a CRPS run in head mode (INNOISE = head); $XRUN has $(XINN), loss $(P["loss"])")
+XNOISE == "headcorrnt" && !(XINN === :head && P["loss"] in (:crps, :es)) &&
+    error("headcorrnt is for a CRPS or energy-score run in head mode (INNOISE = head); $XRUN has $(XINN), loss $(P["loss"])")
 # the head's START (HEAD = identity | inj) does not enter the deployed closure
 (P["input"], P["seq"], P["act"]) == (:full, :lags, :tanh) && (XGEN || P["head"] in (:identity, :inj)) ||
     error("the deployed CNN is SEQ = lags, INPUT = full, ACT = tanh; $XRUN has $((P["input"], P["seq"], P["act"]))")
 h, K, D = P["h"], P["K"], P["D"]
+const XNDENSE = get(P, "ndense", 2)                 # hidden dense layers (3 since the architecture search, 2026-11-27)
 scaling = P["scaling"]
 nin, nreg = size(scaling.input_map)
 cols = P["cols"]
@@ -99,7 +103,7 @@ pred3 = XGEN ? P["gen"][seed].mean3 : only(values(P["pred3"]))
 # step3_data.jl's `lagrows`: rows of dQ^{n-k} and q*^{n-k}; the increments after the regressor)
 hist = RF.HistorySpec(; h, n_qoi = NQ, hist_var = :q_star_q, include_predictor = true)
 RF.nfeatures(hist) == nreg || error("regressor width $(RF.nfeatures(hist)), the input map reads $nreg")
-spec = RF.LSTMSpec(; hist, n_hidden = D, n_latent = 0, n_encoder = 0, arch = :cnn,
+spec = RF.LSTMSpec(; hist, n_hidden = D, n_layers = XNDENSE, n_latent = 0, n_encoder = 0, arch = :cnn,
                    emission = XGEN ? :generator : :constant,
                    window = 1, n_in = nin, n_conv = C, kernel = K, skip = !isempty(XSKIP))
 lagq(k) = (NQ + 2(k - 1) * NQ + 1):(NQ + (2k - 1) * NQ)
@@ -123,7 +127,10 @@ qs = permutedims(REF["q_star"][:, cols[tr]])
 Ws = nothing
 if !isempty(XSKIP)
     lc, lsc, lhl = load(joinpath(XTO, "..", "TO_LRS", XSKIP, "LinReg.jld2"), "c", "scaling", "hist_len")
-    lhl == h || error("skip $XSKIP: history $lhl, the network's $h")
+    lhl <= h || error("skip $XSKIP: history $lhl, longer than the network's $h")
+    # a shorter LinReg history (architecture search): its regressor is the leading block of the network's (q^{n*},
+    # then lag pairs from the newest) plus the bias, so its map is padded with zeros on the older lags
+    lhl < h && (lc = hcat(lc[:, 1:((2lhl + 1) * NQ)], zeros(eltype(lc), NQ, 2(h - lhl) * NQ), lc[:, end:end]))
     Ws = RF.linreg_skip_map(lc, lsc, scaling, hist)
     a0, b0 = 400, size(REF["q_star"], 2)
     cols[1] - a0 + 1 >= 1 || error("the record columns start before step $a0")
@@ -183,15 +190,28 @@ elseif XNOISE == "mvgnt"
     haskey(P, "S_noisy") && @printf("  residual under its own noise, sd / deployed sd %s\n",
                                     fmt(sqrt.(diag(P["S_noisy"][seed]) ./ diag(Sd)); d = 3))
 elseif XNOISE == "headcorrnt"
-    bd = Float64.(vec(r.refit.ps.head.bd))
+    # the learned sds: the CRPS head's exp(bd); an energy-score head's (card stage1_retrain.md, the correlated nonlinear
+    # terms (i) and (ii)) those of L L', L its learned lower factor (cnn_mean_fit.jl `es_L`: the lower triangle). The
+    # correlation: S_noisy's, the refitted network's 1-10 TU residual under the history noise it trained with (for (ii),
+    # INNOISE_DIAG, the head's sds only: the plan's D11)
+    Ls = P["loss"] === :es ? Float64.(r.refit.ps.head.L) .* [i >= j for i in 1:NQ, j in 1:NQ] : nothing
+    bd = Ls === nothing ? Float64.(vec(r.refit.ps.head.bd)) : log.(sqrt.(diag(Ls * Ls')))
     Sn = P["S_noisy"][seed]
     LR = headof(Sn)[2]
-    prov = "the learned sds (the refitted CRPS head, the noise it trained with) with the correlation of S_noisy, " *
-           "its 1-10 TU residual under that noise, about zero"
+    prov = "the learned sds (the refitted " * (Ls === nothing ? "CRPS head" : "energy-score head, sds of L L'") *
+           ", the noise it trained with) with the correlation of S_noisy, its 1-10 TU residual under that noise" *
+           (get(P, "innoise_diag", false) ? " (the head's sds only in its history)" : "") * ", about zero"
     e = maximum(abs, exp.(bd) ./ sqrt.(diag(P["S_deploy"][seed])) .- 1)
     e < 1e-5 || error("the refitted head's sds differ from S_deploy's by $e")
+    # the deployed Σ = D R D (D = exp(bd), R = LR LR') is the learned sds with S_noisy's correlation, exactly
+    let d = exp.(bd), Sd = Diagonal(exp.(bd)) * (LR * LR') * Diagonal(exp.(bd))
+        (e2 = maximum(abs, Sd .- d .* (Sn ./ sqrt.(diag(Sn) * diag(Sn)')) .* d') / maximum(d)^2) < 1e-10 ||
+            error("the deployed Σ is not the learned sds with S_noisy's correlation (rel. diff $e2)")
+    end
     @printf("  learned sd / sd of the residual under its own noise %s; that residual's correlation, max |off-diagonal| %.3f\n",
             fmt(exp.(bd) ./ sqrt.(diag(Sn)); d = 3), maximum(abs, LR * LR' - I))
+    Ls === nothing || @printf("  the energy-score head's own correlation (L L') against S_noisy's, max |diff| %.3f\n",
+                              maximum(abs, (Ls * Ls') ./ sqrt.(diag(Ls * Ls') * diag(Ls * Ls')') .- LR * LR'))
 elseif XNOISE == "gen"
     bd = zeros(NQ)
     LR = Float64.(r.refit.ps.L) .* [i >= j for i in 1:NQ, j in 1:NQ]          # the noise skip, lower triangular
@@ -199,9 +219,15 @@ elseif XNOISE == "gen"
     S = F["Sigma"]
     prov = "step 5 generator (crps_gen): network on [features; q*; eps] + Ws z + L eps, L learned from chol of " *
            "the skip's Sigma; nothing added after"
-    @printf("  L L' sd / skip's Sigma sd %s; corr max |L L' - Sigma| %.3f
+    if all(iszero, LR)      # a generator without L (RIKFLOW_CNN_GEN_NOL = 1): its spread is the network's alone
+        get(F, "nol", false) === true || error("L = 0 but $XRUN is not a no-L generator (fits.jld2 nol)")
+        prov *= " (no L: L = 0, the network's own spread only)"
+        println("  L = 0: a generator without L, the noise skip adds nothing")
+    else
+        @printf("  L L' sd / skip's Sigma sd %s; corr max |L L' - Sigma| %.3f
 ", fmt(sqrt.(diag(LR * LR') ./ diag(S)); d = 3),
-            maximum(abs, (LR * LR') ./ sqrt.(diag(LR * LR') * diag(LR * LR')') .- S ./ sqrt.(diag(S) * diag(S)')))
+                maximum(abs, (LR * LR') ./ sqrt.(diag(LR * LR') * diag(LR * LR')') .- S ./ sqrt.(diag(S) * diag(S)')))
+    end
 elseif XNOISE == "head"
     bd = Float64.(vec(r.refit.ps.head.bd))
     LR = Matrix(1.0I, NQ, NQ)

@@ -78,6 +78,11 @@ const CWDS = envcv("WDS", "1e-1", Float64)
 const CSEEDS = envcv("SEEDS", "1,2,3", Int)
 const K = parse(Int, envc("K", "2"))
 const D = parse(Int, envc("D", "64"))
+# RIKFLOW_CNN_NDENSE = 2 (default: the two hidden dense layers of width D of every network so far) | 3 (the architecture
+# search, Rik 2026-11-27: "even with an extra dense layer"; card analysis/cards/arch_search.md): the number of hidden
+# dense layers. Saved as `ndense` in fits / pred.jld2; cnn_closure_export.jl exports any number (V104, the 3-layer smoke).
+const NDENSE = parse(Int, envc("NDENSE", "2"))
+NDENSE >= 1 || error("RIKFLOW_CNN_NDENSE must be at least 1; got $NDENSE")
 # RIKFLOW_CNN_NOSTOP = 1: never stop early, train to MAXUPD however flat the validation loss (Rik,
 # 2026-10-22: "keep continuing despite flat validation loss to see if we get an improvement later");
 # RIKFLOW_CNN_NODECAY = 1: also keep the learning rate constant. The validation curve is kept either way,
@@ -102,13 +107,24 @@ CREFIT_UPD in (:best, :last) || error("RIKFLOW_CNN_REFIT_UPD must be best or las
 const CDEV = Symbol(envc("DEVICE", "cpu"))
 CDEV in (:cpu, :gpu) || error("RIKFLOW_CNN_DEVICE must be cpu or gpu; got $CDEV")
 CDEV === :gpu && @eval using cuDNN                          # NNlib's cuDNN extension: Lux's Conv on CuArrays
+using SpecialFunctions: erfc                                # the CRPS's Φ, on either device (CUDA's SpecialFunctionsExt)
 "To the device: `CuArray` on the GPU (errors if none is functional, never a silent CPU fallback), else identity."
 const DEVF = CDEV === :gpu ? RF.m4_device("cuda") : identity
 todev(x) = Lux.fmap(DEVF, x)
 const CLOSS = Symbol(envc("LOSS", "nll"))
-CLOSS in (:mse, :rmse, :nll, :crps, :crps_gen) ||
-    error("RIKFLOW_CNN_LOSS must be mse, rmse, nll, crps or crps_gen; got $CLOSS")
-CLOSS === :crps && CDEV === :gpu && error("LOSS = crps is written for the CPU (norm_cdf is a scalar series)")
+CLOSS in (:mse, :rmse, :nll, :crps, :crps_gen, :es, :es_diag) ||
+    error("RIKFLOW_CNN_LOSS must be mse, rmse, nll, crps, crps_gen, es or es_diag; got $CLOSS")
+# LOSS = es | es_diag (card analysis/cards/es_check.md, run list item 2c, Rik 2026-11-25: "Yes, start 2c"): the network
+# mean plus a Gaussian head L ε, scored by the FAIR ENERGY SCORE of RIKFLOW_CNN_ES_M (default 4) draws per row
+# (`RF.energy_fair_samples`, the generator's score), fresh every update from their own stream; the validation loss uses ONE
+# fixed set of RIKFLOW_CNN_ES_MVAL (default 16) draws per row. es: L lower triangular, fully learned (the deployed Σ = L L');
+# es_diag: L diagonal, one scale per QoI. The head is trained with the network, no weight decay on it, and in head mode
+# (INNOISE = head) it supplies the history noise as the CRPS and likelihood heads do. The other losses are untouched.
+const ESL = CLOSS in (:es, :es_diag)
+const ES_M = parse(Int, envc("ES_M", "4"))
+const ES_MVAL = parse(Int, envc("ES_MVAL", "16"))
+ESL && (ES_M >= 2 && ES_MVAL >= 2 || error("RIKFLOW_CNN_ES_M and ES_MVAL must be >= 2"))
+ESL && CDEV === :gpu && error("LOSS = es / es_diag is written for the CPU")
 CLOSS === :crps_gen && CDEV === :gpu && error("LOSS = crps_gen (step 5) is written for the CPU")
 const CINPUT = Symbol(envc("INPUT", "full"))
 CINPUT in (:full, :nodiff, :rel) || error("RIKFLOW_CNN_INPUT must be full, nodiff or rel; got $CINPUT")
@@ -156,10 +172,10 @@ const WINIT = CINIT === :he ? kaiming_normal : glorot_uniform
 const OUTINIT = isempty(SKIP) ? glorot_uniform : zeros32
 const CSKIPB = Symbol(envc("SKIPBIAS", "zero"))
 CSKIPB in (:zero, :lux) || error("RIKFLOW_CNN_SKIPBIAS must be zero or lux; got $CSKIPB")
-"With SKIP (and SKIPBIAS = zero), zero the output layer's bias (`layer_4` of `mkmodel`'s chain): the fit starts at the LinReg."
+"With SKIP (and SKIPBIAS = zero), zero the output layer's bias (`layer_<2 + NDENSE>` of `mkmodel`'s chain): the fit starts at the LinReg."
 function skip_start!(net)
     (isempty(SKIP) || CSKIPB === :lux) && return net
-    out = CARCH === :linear ? net.layer_2 : net.layer_4            # the output layer of `mkmodel`'s chain
+    out = CARCH === :linear ? net.layer_2 : net[Symbol("layer_", 2 + NDENSE)]   # the output layer of `mkmodel`'s chain
     all(iszero, out.weight) || error("skip_start!: the output layer is not the zero-initialised one")
     fill!(out.bias, 0)
     return net
@@ -219,11 +235,13 @@ function mkmodel(C)
                  FlattenLayer())
     nflat = (NSTEP - 2(K - 1)) * C
     CSEQ === :full &&                                       # q^{n*} is in the sequence
-        return Chain(conv, Dense(nflat => D, ACTF; init_weight = WINIT), Dense(D => D, ACTF; init_weight = WINIT),
+        return Chain(conv, Dense(nflat => D, ACTF; init_weight = WINIT), hidden_more()...,
                      Dense(D => nq; init_weight = OUTINIT))
     return Chain(Parallel(vcat, conv, NoOpLayer()), Dense(nflat + nq => D, ACTF; init_weight = WINIT),
-                 Dense(D => D, ACTF; init_weight = WINIT), Dense(D => nq; init_weight = OUTINIT))
+                 hidden_more()..., Dense(D => nq; init_weight = OUTINIT))
 end
+"The hidden dense layers after the first: NDENSE - 1 of Dense(D => D, tanh)."
+hidden_more() = [Dense(D => D, ACTF; init_weight = WINIT) for _ in 2:NDENSE]
 "The model's input: the sequence alone (SEQ = full), or the sequence and q^{n*} (SEQ = lags, fullq)."
 modelin(A, Q) = CSEQ === :full ? A : (A, Q)
 
@@ -252,6 +270,12 @@ function head_nll(hd, r)
     return T(0.5) * (nq * T(log(2pi)) + 2sum(hd.bd) - 2sum(hd.Araw .* IMASK) + sum(abs2, z) / size(r, 2))
 end
 """
+Φ(z) elementwise, on either device: SpecialFunctions' `erfc`, which CUDA maps to the device's own (Rik, 2026-11-27: "use
+the library function of the norm_cdf", one implementation for the CPU and the GPU). Fits before 2026-11-27 used
+RikFlow's `norm_cdf` (a scalar series); the two agree to Float32 rounding.
+"""
+ncdf(z) = T(0.5) .* erfc.(-z ./ sqrt(T(2)))
+"""
 Gaussian CRPS per step, summed over the QoIs, of residuals `r` (nq x B) under marginal sds `exp.(bd)`:
 s [z (2 Phi(z) - 1) + 2 phi(z) - 1/sqrt(pi)], z = r / s. The gradient is written out, since `norm_cdf` is
 a series that Zygote would otherwise differentiate term by term: d/dr = 2 Phi(z) - 1, d/ds = 2 phi(z) -
@@ -260,13 +284,13 @@ a series that Zygote would otherwise differentiate term by term: d/dr = 2 Phi(z)
 function head_crps(bd, r)
     s = exp.(bd)
     z = r ./ s
-    Phi, phi = T.(RF.norm_cdf.(z)), T.(RF.norm_pdf.(z))
+    Phi, phi = ncdf(z), T.(RF.norm_pdf.(z))
     return sum(s .* (z .* (2 .* Phi .- 1) .+ 2 .* phi .- 1 / sqrt(T(pi)))) / size(r, 2)
 end
 Zygote.@adjoint function head_crps(bd, r)
     s = exp.(bd)
     z = r ./ s
-    Phi, phi = T.(RF.norm_cdf.(z)), T.(RF.norm_pdf.(z))
+    Phi, phi = ncdf(z), T.(RF.norm_pdf.(z))
     B = size(r, 2)
     y = sum(s .* (z .* (2 .* Phi .- 1) .+ 2 .* phi .- 1 / sqrt(T(pi)))) / B
     back(dy) = (dy .* vec(sum(s .* (2 .* phi .- 1 / sqrt(T(pi))); dims = 2)) ./ B, dy .* (2 .* Phi .- 1) ./ B)
@@ -276,10 +300,30 @@ end
 crps_eval(r, s) = mean(sum(RF.crps_gaussian.(0.0, s, r); dims = 1))
 "The head's marginal sds: Sigma = D (A'A)^{-1} D, D = diag(exp(bd)) (A = I unless the head is a likelihood's)."
 function head_sd(hd)
+    ESL && return sqrt.(diag(es_L(hd) * es_L(hd)'))
     Ar = Float64.(Array(hd.Araw))
     A = tril(Ar, -1) + Diagonal(exp.(diag(Ar)))
     return exp.(Float64.(Array(hd.bd))) .* sqrt.(diag(inv(A' * A)))
 end
+# LOSS = es / es_diag: the head is `(; L)`, used through the mask (lower triangle, or the diagonal for es_diag), so the
+# entries outside it get no gradient and stay at their start (0)
+const ESMASK = CLOSS === :es_diag ? T[i == j for i in 1:nq, j in 1:nq] : T[i >= j for i in 1:nq, j in 1:nq]
+"The energy-score head's factor L (Float64, host)."
+es_L(hd) = Float64.(Array(hd.L)) .* Float64.(ESMASK)
+"""
+`M = size(E, 2) / B` draws for each of the `B` rows: the mean `mu` (nq x B) plus `L ε`, column `b + (m - 1) B` of `E`
+the deviates of draw `m` of row `b` (the generator's layout); returns `N_Q x B x M`.
+"""
+function es_samples(mu, L, E)
+    B = size(mu, 2)
+    M = size(E, 2) ÷ B
+    M * B == size(E, 2) || error("es_samples: E has $(size(E, 2)) columns for $B rows")
+    return reshape(repeat(mu, 1, M) .+ (L .* ESMASK) * E, nq, B, M)
+end
+"The fair energy score of the head's draws about the network mean `mu` against `Y` (the generator's score)."
+es_loss(hd, mu, Y, E) = RF.energy_fair_samples(es_samples(mu, hd.L, E), Y)
+"Lower factor of the injected / deployed Σ of a head: L for the energy-score heads, else D A^{-1} (`head_factor`)."
+head_L(hd) = ESL ? es_L(hd) : head_factor(hd)
 const LS_CRPS = crps_eval(Yva .- Cls' * Rva_, vec(std(Rls; dims = 2)))
 # The LS floor's rms on its own fit rows (1-8.2 TU), per QoI: below it, the network fits its training data
 # better than any linear mean model of the regressor (Rik, 2026-11-02: "Without weight decay do the CNNs fit
@@ -304,7 +348,7 @@ const Aall_d, Qall_d, Yall_d = DEVF(cat(Atr, Ava; dims = 3)), DEVF(hcat(Qtr, Qva
 const CPROBE = envc("PROBE", "")
 if !isempty(CPROBE)
     F = load(joinpath(TO_folder, CPROBE, "fits.jld2"))
-    (F["K"], F["D"], F["input"], F["seq"], F["act"]) == (K, D, CINPUT, CSEQ, CACT) ||
+    (F["K"], F["D"], get(F, "ndense", 2), F["input"], F["seq"], F["act"]) == (K, D, NDENSE, CINPUT, CSEQ, CACT) ||
         error("PROBE: $CPROBE was fitted with K, D, input, seq, act = $((F["K"], F["D"], F["input"], F["seq"], F["act"]))")
     cfg.h == 5 || error("PROBE compares against LinReg1 (h = 5)")
     rows10 = findall(n -> cfg.train_range[1] <= n <= cfg.train_range[2], cols)
@@ -382,9 +426,28 @@ end
 # INNOISE_SIGMA then only sets the head's start (with HEAD = inj).
 const CINN = Symbol(envc("INNOISE", "none"))
 CINN in (:none, :fixed, :head) || error("RIKFLOW_CNN_INNOISE must be none, fixed or head; got $CINN")
-CINN === :head && CLOSS ∉ (:nll, :crps) && error("INNOISE = head needs a head: LOSS nll or crps, got $CLOSS")
-CHEAD === :inj && CINN === :none && error("HEAD = inj starts the head at the injected Σ: set INNOISE")
+CINN === :head && CLOSS ∉ (:nll, :crps, :es, :es_diag) && error("INNOISE = head needs a head: LOSS nll, crps, es or es_diag, got $CLOSS")
+# HEAD = inj with INNOISE = none (Rik, 2026-11-26, the 2c check without history noise: "redo this without noise on the
+# history, start from the noise-trained linear model"): the head starts at INNOISE_SIGMA's Σ, nothing is injected.
+CHEAD === :inj && CINN === :none && @info "HEAD = inj without input noise: the head starts at INNOISE_SIGMA's Σ only"
+# RIKFLOW_CNN_VAL_PAIRED = 1 (Rik, 2026-11-29: paired early stopping; memory #85): where the history noise is the model's
+# own (INNOISE = head; GEN_HIST = own / owntot), each validation loss is the training loss on the validation rows at that
+# iterate's own noise, so successive values are different functions and the early stop favours whichever iterate had the
+# least noise. Paired: at each validation the best-so-far parameters are scored under the CURRENT noise as well, and the
+# current iterate replaces them only if it is lower there (patience and lr decay count the same comparison). The stored
+# validation loss is still the best iterate's own-noise one; at a fixed point of the noise it is the plain criterion.
+# Default 0: unchanged bit for bit. With a fixed or no noise the two criteria coincide.
+const VAL_PAIRED = envc("VAL_PAIRED", "0") == "1"
+VAL_PAIRED && @info "paired early stopping: the best-so-far iterate is rescored under the current iterate's noise"
 const CINN_SRC = envc("INNOISE_SIGMA", "ls")
+# RIKFLOW_CNN_INNOISE_S1 = deploy (default: stage 1 injects INNOISE_SIGMA's Σ as the refit does; every stored fit) |
+# heldout (card stage1_retrain.md, D3: every fitted piece of stage 1 on 1-8.2 TU): with INNOISE = fixed and INNOISE_SIGMA
+# = <run>, stage 1 injects that run's STAGE-1 residual Σ on the fit rows (`run_sigma_s1`, its `S_fit`) and only the refit
+# its S_deploy -- the outer loop's chain with every round held out.
+const CINN_S1 = Symbol(envc("INNOISE_S1", "deploy"))
+CINN_S1 in (:deploy, :heldout) || error("RIKFLOW_CNN_INNOISE_S1 must be deploy or heldout; got $CINN_S1")
+CINN_S1 === :heldout && !(CINN === :fixed && CINN_SRC != "ls" && !startswith(CINN_SRC, "lrs:")) &&
+    error("RIKFLOW_CNN_INNOISE_S1 = heldout is for INNOISE = fixed with INNOISE_SIGMA = <run dir>")
 "The Σ (standardised target units) a run under TO_LSTM deploys, for seed `seed` (see INNOISE above)."
 function run_sigma(run, seed)
     # `lrs:<name>`: a deployed LinReg's own Σ (stoch_distr, its scaled level units) in this run's standardised target
@@ -407,14 +470,23 @@ end
 inj_sigma(seed) = CINN === :none ? (nothing, "none") :
                   CINN_SRC == "ls" ? (mom0(Rls), "least squares' residual on the fit rows, about zero") :
                   run_sigma(CINN_SRC, seed)
+"The head's start Σ for seed `seed` (HEAD = inj): INNOISE_SIGMA's Σ, injected or not (= `inj_sigma`'s with input noise)."
+head_start_sigma(seed) = CINN_SRC == "ls" ? mom0(Rls) : first(run_sigma(CINN_SRC, seed))
 """
 The head's start for seed `seed`: `HEAD0`, or (HEAD = inj) the head of the injected Σ in the library's
 parametrisation (as `head_from_residuals`): its sds, and for the likelihood its correlation; the CRPS head has
 none (A = I, frozen).
 """
-function head_init(seed)
+function head_init(seed; S = nothing)
+    # `S`: the start's Σ instead of the injected one (STAGE1 = heldout_skip: the refitted skip's own Σ in stage 1)
+    if ESL                                  # the energy-score head: L at the Cholesky factor (es) or the sds (es_diag)
+        CHEAD in (:inj, :identity) || error("LOSS = $CLOSS: RIKFLOW_CNN_HEAD must be inj or identity")
+        CHEAD === :identity && return (; L = Matrix{T}(I, nq, nq))
+        S = S === nothing ? head_start_sigma(seed) : S
+        return (; L = T.(CLOSS === :es_diag ? Matrix(Diagonal(sqrt.(diag(S)))) : cov_factor(S)))
+    end
     CHEAD === :inj || return (; bd = copy(HEAD0.bd), Araw = copy(HEAD0.Araw))
-    S = first(inj_sigma(seed))
+    S = S === nothing ? head_start_sigma(seed) : S
     sd = sqrt.(diag(S))
     CLOSS === :crps && return (; bd = T.(log.(sd)), Araw = zeros(T, nq, nq))
     Pm = inv(Symmetric(S ./ (sd * sd')))
@@ -422,16 +494,24 @@ function head_init(seed)
     A = J * cholesky(Symmetric(J * Pm * J)).U * J          # lower triangular, A'A = R^{-1}
     return (; bd = T.(log.(sd)), Araw = T.(tril(A, -1) + Diagonal(log.(diag(A)))))
 end
-"The factor of the noise injected at parameters `p`: the head's (INNOISE = head; host, no gradient), else `Lfix`."
-inj_factor(p, Lfix) = CINN === :head ? head_factor(p.head) : Lfix
+# RIKFLOW_CNN_INNOISE_DIAG = 1 (Rik, 2026-11-26: "training a full head on diagonal history noise"; INNOISE = head, LOSS
+# nll or es): the history carries only the head's sds, independent per QoI, while the head keeps and deploys its full Σ;
+# separates the head's correlation from the history noise's.
+const INN_DIAG = envc("INNOISE_DIAG", "0") == "1"
+INN_DIAG && !(CINN === :head && CLOSS in (:nll, :es)) && error("INNOISE_DIAG = 1 is for INNOISE = head with a full head (LOSS nll or es)")
+"The diagonal factor with the sds of `L L'`."
+diag_factor(L) = Matrix(Diagonal(sqrt.(vec(sum(abs2, L; dims = 2)))))
+"The factor of the noise injected at parameters `p`: the head's (INNOISE = head; host, no gradient; INNOISE_DIAG: its sds
+only), else `Lfix`."
+inj_factor(p, Lfix) = CINN === :head ? (INN_DIAG ? diag_factor(head_L(p.head)) : head_L(p.head)) : Lfix
 "The network's input (A, Q) for mapped columns `Z` (nin x B) with the window noise `eta` added (host)."
 noisy_tensor(Z, eta) = lagtensor(Float64.(Z) .+ P * window_noise(eta))
 const LLS_INJ = cov_factor(mom0(Rls))                   # least squares' own noise, for its noisy comparator
 CINN === :none || @info "input noise" CINN CINN_SRC CHEAD
 # the head's start reproduces the injected Σ (HEAD = inj): its factor's covariance against Σ (the CRPS: diagonal)
 if CHEAD === :inj
-    let S = first(inj_sigma(first(CSEEDS))), L = head_factor(head_init(first(CSEEDS)))
-        Sh, St = L * L', CLOSS === :crps ? Diagonal(diag(S)) : S
+    let S = head_start_sigma(first(CSEEDS)), L = head_L(head_init(first(CSEEDS)))
+        Sh, St = L * L', CLOSS in (:crps, :es_diag) ? Diagonal(diag(S)) : S
         (e = maximum(abs, Sh .- St) / maximum(diag(St))) < 1e-5 || error("the head's start differs from the injected Σ by $e")
         @info "head starts at the injected Σ" rel_err = e
     end
@@ -439,6 +519,168 @@ end
 
 # DAGGER (RIKFLOW_CNN_DAGGER, step-4 card "DAgger on k1"): rollout rows labelled by TO tracking, see dagger_data.jl
 include(joinpath(@__DIR__, "dagger_data.jl"))
+
+# V105 (card es_check.md): the energy-score loss is the generator's score on the same draws, and the full head with a
+# diagonal L scores as the diagonal head
+if ESL
+    let rng = Xoshiro(105), B = 7, M = 5, mu = randn(rng, T, nq, B), Y = randn(rng, T, nq, B), E = randn(rng, T, nq, B * M)
+        L = T.(tril(randn(rng, nq, nq)) + 3I) .* ESMASK
+        X = es_samples(mu, L, E)
+        # by hand: the fair energy score, sample by sample
+        a = sum(sqrt(sum(abs2, Float64.(mu[:, b]) .+ Float64.(L) * Float64.(E[:, b + (m - 1) * B]) .- Float64.(Y[:, b]))) for b in 1:B, m in 1:M) / M
+        g = sum(sqrt(sum(abs2, Float64.(L) * (Float64.(E[:, b + (m - 1) * B]) .- Float64.(E[:, b + (k - 1) * B])))) for b in 1:B, m in 1:M, k in 1:M if m < k)
+        ref = (a - g / (M * (M - 1))) / B
+        e1 = abs(Float64(es_loss((; L), mu, Y, E)) - ref) / abs(ref)
+        e2 = maximum(abs, X[:, 3, 2] .- (mu[:, 3] .+ L * E[:, 3 + B]))
+        Ld = T.(Matrix(Diagonal(diag(L))))
+        e3 = abs(Float64(RF.energy_fair_samples(reshape(repeat(mu, 1, M) .+ (Ld .* T[i >= j for i in 1:nq, j in 1:nq]) * E, nq, B, M), Y)) -
+                 Float64(RF.energy_fair_samples(reshape(repeat(mu, 1, M) .+ (Ld .* T[i == j for i in 1:nq, j in 1:nq]) * E, nq, B, M), Y)))
+        e1 < 1e-5 && e2 < 1e-5 && e3 == 0 || error("V105: the energy-score head fails its checks: $e1, $e2, $e3")
+        @info "V105: es_loss = the fair energy score by hand; the draws' layout; a diagonal L scores the same under either mask" rel_err = e1
+    end
+end
+
+# RIKFLOW_CNN_STAGE1 = skip (default: stage 1 on the frozen skip, as every stored fit) | heldout_skip (card es_check.md;
+# run list item 1, issue V; Rik 2026-11-20: "retrain them correctly"): the head path's stage 1 (settings, early stop) uses
+# as its skip the skip's RECIPE refitted on the stage-1 fit rows (`TO_LRS/<SKIP>_s1`, tools/skip_heldout.jl), as the
+# generator's GEN_STAGE1 = heldout_skip: its target is that model's residual about its MVG mean, the history noise reaches
+# it through that model's own linear response, and the head starts at that model's Σ (HEAD = inj). The refit on 1-10 TU is
+# unchanged (the deployed skip, its target, its Σ). The construction is shared with the generator (`SKIP_S1`).
+const CSTAGE1 = Symbol(envc("STAGE1", "skip"))
+CSTAGE1 in (:skip, :heldout_skip) || error("RIKFLOW_CNN_STAGE1 must be skip or heldout_skip; got $CSTAGE1")
+if CSTAGE1 === :heldout_skip
+    isempty(SKIP) && error("STAGE1 = heldout_skip needs RIKFLOW_MLP_SKIP")
+    CLOSS === :crps_gen && error("the generator sets its stage 1 with RIKFLOW_CNN_GEN_STAGE1")
+    # INNOISE = fixed (Rik, 2026-11-26, the RMSE rows of the 2c table): at the skip's own Σ, whose stage-1 counterpart is
+    # the refitted skip's (`HELDOUT_FIXED`); or (card stage1_retrain.md, the outer loop's later rounds) at a run's Σ with
+    # INNOISE_S1 = heldout, stage 1 then injecting that run's stage-1 S_fit
+    CINN in (:none, :head) || (CINN === :fixed && (envc("INNOISE_SIGMA", "ls") == "lrs:" * SKIP || CINN_S1 === :heldout)) ||
+        error("STAGE1 = heldout_skip is written for INNOISE = none, head, or fixed with INNOISE_SIGMA = lrs:<SKIP> or a run dir with INNOISE_S1 = heldout")
+    (CBLOCK || DAG) && error("STAGE1 = heldout_skip is not written for BLOCK or DAGGER")
+end
+const NEED_S1 = CSTAGE1 === :heldout_skip || (CLOSS === :crps_gen && envc("GEN_STAGE1", "skip") == "heldout_skip")
+"""
+A white LinReg's (`TO_LRS/<name>/LinReg.jld2`) predicted correction (raw) on the record columns of the skip, and
+its MVG mean (raw) and Σ (its scaled units), as step3_data.jl's SKIPQ computes the skip's.
+"""
+function s1_linreg_pred(name)
+    d1 = load(joinpath(TO_folder, "..", "TO_LRS", name, "LinReg.jld2"))
+    s1, hl1 = d1["scaling"].in_scaling, d1["hist_len"]
+    hl1 == SKIPQ.hl || error("$name: history $hl1, the skip's $(SKIPQ.hl)")
+    hs = RF.HistorySpec(; h = hl1, n_qoi = nq, hist_var = :q_star_q, include_predictor = true)
+    a0, b0 = cfg.train_range[1], size(rec.q_star, 2)
+    X, _, st = RF.build_history(hs, RF.scale_input(rec.q_star[:, a0:b0], s1), RF.scale_input(rec.q[:, a0:(b0 + 1)], s1))
+    X = Float64.(X)
+    cs = (a0 - 1) .+ st
+    cs[1] == SKIPQ.first && cs[end] == SKIPQ.last || error("$name: steps $(cs[1])-$(cs[end]), the skip's $(SKIPQ.first)-$(SKIPQ.last)")
+    sg1 = vec(s1.sigma)
+    pred = permutedims((X * permutedims(Matrix{Float64}(d1["c"])) .- X[:, 1:nq]) .* sg1')
+    sgo1 = vec(d1["scaling"].out_scaling.sigma)
+    # its linear response to a regressor perturbation dx in `dat`'s scaling (raw), as step3_data.jl's SKIPK
+    fsd = vcat(repeat(vec(dat.scaling.in_scaling.sigma), 2cfg.h + 1), 1.0)
+    K1 = Diagonal(sg1) * padlags(Matrix{Float64}(d1["c"]), hl1, cfg.h) * Diagonal(fsd ./ vcat(repeat(sg1, 2cfg.h + 1), 1.0))
+    return (; d = d1, pred, mu_raw = sgo1 .* Vector{Float64}(mean(d1["stoch_distr"])),
+            Sigma = Matrix{Float64}(cov(d1["stoch_distr"])), sgo = sgo1, K = K1)
+end
+"The skip's recipe refitted on the stage-1 fit rows (`<SKIP>_s1`), checked; shared by the head path and the generator."
+const SKIP_S1 = !NEED_S1 ? nothing : let
+    own = s1_linreg_pred(SKIP)                                    # the function, checked on the skip itself
+    maximum(abs, own.pred .- SKIPQ.pred) <= 1e-12 * maximum(abs, SKIPQ.pred) ||
+        error("s1_linreg_pred does not reproduce the skip's own predictions")
+    maximum(abs, own.K .- SKIPK) <= 1e-12 * maximum(abs, SKIPK) || error("s1_linreg_pred's response is not SKIPK")
+    s = s1_linreg_pred(SKIP * "_s1")
+    # `<SKIP>_s1` is fitted on the stage-1 rows of the skip's own history (h = 5). A network with a longer history
+    # (architecture search) starts h - 5 steps later and its stage 1 ends up to (h - 5) / 5 steps later (the 0.8
+    # split of fewer rows), so the refit has seen no validation row of it; otherwise the rows must match.
+    fr1 = s.d["s1_fit_rows"]
+    (cfg.h == SKIPQ.hl ? fr1 == (cols_tr[1], cols_tr[ntr]) : fr1[1] <= cols_tr[1] && fr1[2] <= cols_tr[ntr]) ||
+        error("$(SKIP)_s1 was fitted on rows $fr1, stage 1 fits $((cols_tr[1], cols_tr[ntr]))")
+    # in the network's standardised target, at record column n: (stage-1 skip + its MVG mean - skip - mo) / so
+    off = (s.pred .+ s.mu_raw .- SKIPQ.pred .- mo) ./ so
+    # its response checked against its own predictions on pairs of record steps (as step3_data.jl's SKIPK)
+    let ra = 1:200, rb = 1001:1200, ca = cols_tr[ra], cb = cols_tr[rb], at(c) = c .- SKIPQ.first .+ 1
+        lhs = s.pred[:, at(ca)] .- s.pred[:, at(cb)]
+        rhs = s.K * (Float64.(dat.Xc[:, ra]) .- Float64.(dat.Xc[:, rb])) .- (rec.q_star[:, ca] .- rec.q_star[:, cb])
+        (e = maximum(abs, lhs .- rhs) / maximum(abs, lhs)) < 1e-8 || error("$(SKIP)_s1: linear response off by $e")
+    end
+    (; off, Sigma = Diagonal(s.sgo ./ so) * s.Sigma * Diagonal(s.sgo ./ so), prov = s.d["s1_provenance"], K = s.K,
+     pred = s.pred, mu_raw = s.mu_raw)
+end
+"Stage 1's skip beyond the skip LinReg (standardised target) at record columns `c` (heldout_skip)."
+s1_off(c) = SKIP_S1.off[:, c .- SKIPQ.first .+ 1]
+"The head path's stage-1 targets and noise response (STAGE1 = heldout_skip); `nothing` otherwise."
+const S1H = CSTAGE1 !== :heldout_skip ? nothing : let
+    Yt, Yv = Ytr .- s1_off(cols_tr[1:ntr]), Yva .- s1_off(cols_tr[(ntr + 1):end])
+    # V105: the stage-1 target is the refitted skip's residual about its MVG mean, rebuilt from the record directly
+    at(c) = c .- SKIPQ.first .+ 1
+    direct = (rec.q[:, cols_tr .+ 1] .- rec.q_star[:, cols_tr] .- SKIP_S1.pred[:, at(cols_tr)] .- SKIP_S1.mu_raw) ./ so
+    (e = maximum(abs, hcat(Yt, Yv) .- direct)) < 1e-9 || error("V105: the held-out stage-1 target differs from the record by $e")
+    @info "STAGE1 = heldout_skip: the head path's stage 1 on the refitted skip" SKIP recipe = SKIP_S1.prov.recipe rows = SKIP_S1.prov.rows sd_over_skip_sd = sqrt.(diag(SKIP_S1.Sigma) ./ diag(first(run_sigma("lrs:" * SKIP, 1)))) target_check = e
+    (; Ytr = Yt, Yva = Yv, Ytr_d = DEVF(T.(Yt)), Yva_d = DEVF(T.(Yv)), Yf = Yf .- s1_off(cols))
+end
+"The stage-1 skip's response to a regressor perturbation `dx` (standardised target): the refitted skip's, else the skip's."
+s1h_dy(dx) = CSTAGE1 === :heldout_skip ? (SKIP_S1.K * dx) ./ so : skip_dy(dx)
+"""
+S_fit (card stage1_retrain.md): the second moment about zero of a stage-1 network's residual on the fit rows (1-8.2 TU)
+against its stage-1 target `Yt`, under the history noise of factor `Li` (`nothing`: the recorded history), from four
+fixed draws (streams seed + 601 ... 604; the skip's response to the same noise taken off, as in training). `prd(A, Q)`:
+the network on host windows (standardised target, Float64). The stage-1 counterpart of `S_deploy` / `S_noisy`.
+"""
+function stage1_sfit(prd, Yt, Li, seed)
+    Z = Float64.(Xc[:, 1:ntr])
+    Li === nothing && return mom0(Yt .- prd(lagtensor(Z)...))
+    return sum(1:4) do rep
+        en = eta_from(Li, randn(Xoshiro(seed + 600 + rep), nq, cfg.h * ntr))
+        mom0(Yt .- prd(noisy_tensor(Z, en)...) .- s1h_dy(window_noise(en))) ./ 4
+    end
+end
+"""
+`S_fit` of seed `seed`'s stage-1 network in a stored run (`F` its fits.jld2, `r` that seed's entry), recomputed from the
+network with the noise it was trained with (head mode: its head's factor at the best iterate, INNOISE_DIAG its sds;
+fixed: the injected Σ's factor). The run must be of this call's recipe (target, skip, stage 1, loss: checked).
+"""
+function sfit_recompute(F, r, C, seed)
+    (F["K"], F["D"], get(F, "ndense", 2), F["input"], F["seq"], F["act"]) == (K, D, NDENSE, CINPUT, CSEQ, CACT) ||
+        error("S_fit: the run has another architecture")
+    get(F, "skip", "") == SKIP && get(F, "target_scale", :own) === TARGET_SCALE && get(F, "stage1", :skip) === CSTAGE1 ||
+        error("S_fit: the run has another skip, target scale or stage 1 than this call")
+    inn = get(F, "innoise", :none)
+    inn === :head && F["loss"] !== CLOSS && error("S_fit: a head run of loss $(F["loss"]) read with LOSS = $CLOSS")
+    model = mkmodel(C)
+    prd(A, Q) = Float64.(first(model(modelin(A, Q), r.ps.net, r.st)))
+    Li = inn === :none ? nothing : inn === :fixed ? cov_factor(r.noisy.Sinj) :
+         (L = head_L(r.ps.head); get(F, "innoise_diag", false) ? diag_factor(L) : L)
+    return stage1_sfit(prd, CSTAGE1 === :heldout_skip ? S1H.Ytr : Ytr, Li, seed)
+end
+"""
+INNOISE_S1 = heldout: the stage-1 Σ of run `run` (dir under TO_LSTM) for seed `seed` -- its stored `S_fit`, checked
+against a recomputation from its network (V106), or for a run written before S_fit (a recorded-history run only, e.g. the
+architecture search's) the recomputation alone.
+"""
+function run_sigma_s1(run, seed)
+    F = load(joinpath(TO_folder, run, "fits.jld2"))
+    hits = [(k, v) for (k, v) in F["res"] if k[4] == seed]
+    length(hits) == 1 || error("run_sigma_s1: $run has $(length(hits)) fits of seed $seed")
+    (C, _, _, _), r = only(hits)
+    S = sfit_recompute(F, r, C, seed)
+    if haskey(r, :S_fit)
+        (e = maximum(abs, r.S_fit .- S) / maximum(diag(S))) < 1e-5 || error("V106: $run's stored S_fit differs from its recomputation by $e")
+        @info "V106: $run's stored S_fit reproduced" seed rel_err = e
+    else
+        get(F, "innoise", :none) === :none || error("run_sigma_s1: $run (with input noise) has no stored S_fit")
+    end
+    return S
+end
+# INNOISE = fixed with STAGE1 = heldout_skip: stage 1 injects the refitted skip's Σ, as a head there starts at it; the
+# refit on 1-10 TU injects the skip's own (INNOISE_SIGMA), and its network deploys the residual under that noise.
+# INNOISE_S1 = heldout (with or without a skip): stage 1 injects the source run's stage-1 S_fit, the refit its S_deploy.
+const HELDOUT_FIXED = CINN === :fixed && ((CSTAGE1 === :heldout_skip && CINN_SRC == "lrs:" * SKIP) || CINN_S1 === :heldout)
+"Stage 1's injected Σ with HELDOUT_FIXED, and where it came from."
+s1_inj_sigma(seed) = CINN_S1 === :heldout ?
+    (run_sigma_s1(CINN_SRC, seed), "the stage-1 S_fit of $(CINN_SRC) (the refit injects its S_deploy)") :
+    (SKIP_S1.Sigma, "the refitted skip's Σ ($(SKIP)_s1; the refit injects $(CINN_SRC)'s)")
+"The Σ injected in the refit on 1-10 TU, given stage 1's (`r.noisy.Sinj`); `nothing` without input noise."
+refit_inj_sigma(seed, S1) = S1 === nothing ? nothing : HELDOUT_FIXED ? first(inj_sigma(seed)) : S1
 
 # RIKFLOW_CNN_SCORE = <run>[,<run>...] (dirs under TO_LSTM, each written with REFIT; 2026-10-26, the offline basis of
 # input-noise training, results_LSTMS.md Sec. 36): scores only, no fit. Per seed of each run, writes
@@ -463,7 +705,7 @@ if !isempty(CSCORE)
     for run in split(CSCORE, ",")
         F = load(joinpath(TO_folder, run, "fits.jld2"))
         Pr = load(joinpath(TO_folder, run, "pred.jld2"))
-        (F["K"], F["D"], F["input"], F["seq"], F["act"]) == (K, D, CINPUT, CSEQ, CACT) ||
+        (F["K"], F["D"], get(F, "ndense", 2), F["input"], F["seq"], F["act"]) == (K, D, NDENSE, CINPUT, CSEQ, CACT) ||
             error("SCORE: $run was fitted with K, D, input, seq, act = $((F["K"], F["D"], F["input"], F["seq"], F["act"]))")
         Pr["cols"] == cols || error("SCORE: $run's pred.jld2 is on other record columns")
         out = Dict{Int,Any}()
@@ -524,6 +766,214 @@ if !isempty(CSCORE)
     exit()
 end
 
+"Correlation matrix of a covariance."
+corrof_(S) = S ./ sqrt.(diag(S) * diag(S)')
+
+# ==================================================================================================
+# RIKFLOW_CNN_ESCORE = <run>[,<run>...] (card analysis/cards/es_check.md, run list item 2c): scores only, no fit. For every
+# seed of every run (dirs under TO_LSTM written with REFIT and INNOISE = head), the REFITTED network with the Gaussian it
+# deploys (S_deploy: diagonal for crps / es_diag, full for nll, L L' for es) on 10-100 TU, in the run's standardised target
+# (all runs of one call must share it: same SKIP and TARGET_SCALE, checked): per QoI the RMSE of the mean, the CRPS
+# (closed form) and the marginal NLL, and the full NLL, the fair energy score and the variogram score (p = 0.5) from
+# RIKFLOW_CNN_ESCORE_M (default 64) draws, the SAME standard normals for every run (common random numbers). Three times:
+# on the recorded history ("clean"); with ONE COMMON noise path in every window's history ("noisy"; i.i.d. windows of the
+# Σ RIKFLOW_CNN_ESCORE_COMMON = <run>'s seed-1 S_deploy, the same draws for every run; the target minus the skip's
+# response, as in training); and with the closure's OWN noise ("own"; its deployed Σ, the same standard normals), the
+# history it sees online. Own-noise scores alone reward a smaller noise (#85), hence the common path beside them.
+# Writes TO_LSTM/<RIKFLOW_CNN_ESCORE_OUT>.jld2 and prints one line per run and seed.
+# ==================================================================================================
+"Variogram score of order `p` of samples `X` (nq x N x M) against `Y` (nq x N): the mean over rows of the sum over QoI
+pairs of (|y_i - y_j|^p - mean_m |x_i - x_j|^p)^2, unit weights (Scheuerer & Hamill 2015)."
+function vs_samples(X, Y; p = 0.5)
+    nq_, N, M = size(X)
+    s = 0.0
+    for i in 1:(nq_ - 1), j in (i + 1):nq_
+        o = abs.(Y[i, :] .- Y[j, :]) .^ p
+        f = vec(mean(abs.(X[i, :, :] .- X[j, :, :]) .^ p; dims = 2))
+        s += sum(abs2, o .- f)
+    end
+    return s / N
+end
+"The fair CRPS per QoI of samples `X` (nq x N x M) against `Y`, averaged over the rows."
+function crps_fair_perq(X, Y)
+    nq_, N, M = size(X)
+    a = vec(sum(abs.(X .- Y); dims = (2, 3))) ./ (N * M)
+    g = zeros(nq_)
+    for m in 1:(M - 1), mp in (m + 1):M
+        g .+= vec(sum(abs.(X[:, :, m] .- X[:, :, mp]); dims = 2))
+    end
+    return a .- g ./ (N * M * (M - 1))
+end
+"Pooled correlation of samples `X` (nq x N x M) about each row's mean."
+function sample_corr(X)
+    R = reshape(X .- mean(X; dims = 3), size(X, 1), :)
+    Cm = R * R'
+    return Cm ./ sqrt.(diag(Cm) * diag(Cm)')
+end
+const CESCORE = envc("ESCORE", "")
+# RIKFLOW_CNN_ESCORE_SIGMA = head (default: the learned head's Σ, S_deploy) | refit (the refitted network's residual
+# under the head's own history noise, S_noisy, head mode only) | refit_corr (the head's sds with S_noisy's correlation,
+# as the deployed k1a / k2a); Rik, 2026-11-26: "does refitting even matter?". The own-noise scores then draw the same Σ.
+const ESC_SIG = Symbol(envc("ESCORE_SIGMA", "head"))
+ESC_SIG in (:head, :refit, :refit_corr) || error("RIKFLOW_CNN_ESCORE_SIGMA must be head, refit or refit_corr; got $ESC_SIG")
+if !isempty(CESCORE)
+    Mmc = parse(Int, envc("ESCORE_M", "64"))
+    runs = String.(split(CESCORE, ","))
+    common = envc("ESCORE_COMMON", first(runs))
+    Sc = first(run_sigma(common, 1))                         # its seed-1 S_deploy (head mode: the refitted head's Σ)
+    Lc = cov_factor(Sc)
+    N = length(HO)
+    Ec = randn(Xoshiro(20261125), nq, cfg.h * N)             # the history noise's standard normals, common to every run
+    eta_c = eta_from(Lc, Ec)                                 # ONE common history path, i.i.d. windows
+    dx_c = window_noise(eta_c)
+    Zc, Zn = Xf[:, HO], Xf[:, HO] .+ P * dx_c
+    Ycl, Yno = Yf[:, HO], Yf[:, HO] .- skip_dy(dx_c)
+    Emc = randn(Xoshiro(20261126), nq, N * Mmc)                     # the draws: common to every run
+    netpred(model, ps, st, Z) = reduce(hcat, [Float64.(first(model(modelin(lagtensor(Z[:, c])...), ps.net, st)))
+                                              for c in Iterators.partition(1:size(Z, 2), 6000)])
+    fmt3(v) = join((@sprintf("%.4f", x) for x in v), " ")
+    out = Dict{String,Any}()
+    @printf("ESCORE: %d rows of 10-100 TU, M = %d common draws; common history noise: %s seed 1, sd / LS residual sd %s\n",
+            N, Mmc, common, fmt3(sqrt.(diag(Sc) ./ diag(mom0(Rls)))))
+    for run in runs
+        F = load(joinpath(TO_folder, run, "fits.jld2"))
+        Pr = load(joinpath(TO_folder, run, "pred.jld2"))
+        (F["K"], F["D"], get(F, "ndense", 2), F["input"], F["seq"], F["act"]) == (K, D, NDENSE, CINPUT, CSEQ, CACT) ||
+            error("ESCORE: $run was fitted with K, D, input, seq, act = $((F["K"], F["D"], F["input"], F["seq"], F["act"]))")
+        Pr["cols"] == cols || error("ESCORE: $run's pred.jld2 is on other record columns")
+        sc_ = Pr["scaling"].out_scaling
+        maximum(abs, vec(sc_.sigma) .- so) <= 1e-12 * maximum(so) && maximum(abs, vec(sc_.mu) .- mo) <= 1e-12 * maximum(so) ||
+            error("ESCORE: $run's target scaling is not this call's (SKIP = $SKIP, TARGET_SCALE = $TARGET_SCALE)")
+        haskey(Pr, "S_deploy") && Pr["loss"] in (:mse, :rmse, :nll, :crps, :es, :es_diag) ||
+            error("ESCORE: $run has no deployed Σ (a head loss, or a mean-only one written with S_deploy)")
+        for ((C, lr, wd, seed), r) in sort(collect(F["res"]); by = first)
+            haskey(r, :refit) || continue
+            model = mkmodel(C)
+            S = Pr["S_deploy"][seed]
+            if ESC_SIG !== :head
+                haskey(Pr, "S_noisy") || error("ESCORE_SIGMA = $ESC_SIG: $run has no S_noisy (head mode only)")
+                Sn = Pr["S_noisy"][seed]
+                S = ESC_SIG === :refit ? Sn : (d = sqrt.(diag(S)); Matrix(Symmetric(d .* corrof_(Sn) .* d')))
+            end
+            L = cov_factor(S)
+            sd = sqrt.(diag(S))
+            res_ = Dict{Symbol,Any}()
+            # "own": the history noise this closure draws online, its own deployed Σ (Rik, 2026-11-26: "add the scores on
+            # their own noise on history"), from the common path's standard normals (the common run's seed 1 scores the same)
+            dx_o = window_noise(eta_from(L, Ec))
+            Zo, Yo = Xf[:, HO] .+ P * dx_o, Yf[:, HO] .- skip_dy(dx_o)
+            for (lab, Z, Y) in ((:clean, Zc, Ycl), (:noisy, Zn, Yno), (:own, Zo, Yo))
+                mu = netpred(model, r.refit.ps, r.refit.st, Z)
+                rr = Y .- mu
+                X = reshape(repeat(mu, 1, Mmc) .+ L * Emc, nq, N, Mmc)
+                res_[lab] = (; rmse = rmsq(rr), crps = vec(mean(RF.crps_gaussian.(0.0, sd, rr); dims = 2)),
+                             nll = gnll(rr, S), nll_marg = vec(mean(0.5 .* (log(2pi) .+ 2 .* log.(sd) .+ (rr ./ sd) .^ 2); dims = 2)),
+                             es = RF.energy_fair_samples(X, Y), vs = vs_samples(X, Y), crps_s = crps_fair_perq(X, Y),
+                             corr_res = corrof_(mom0(rr .- mean(rr; dims = 2))))
+                @printf("escore %-48s wd %-4g seed %d %-5s | RMSE %.4f [%s] | CRPS %.4f | NLL %.3f | ES %.4f | VS %.4f\n",
+                        run, wd, seed, lab, sum(res_[lab].rmse), fmt3(res_[lab].rmse), sum(res_[lab].crps), res_[lab].nll,
+                        res_[lab].es, res_[lab].vs)
+            end
+            out["$run|$seed"] = (; run, seed, wd, loss = F["loss"], sd, corr = corrof_(S), Sigma = S,
+                                 S_noisy = get(get(Pr, "S_noisy", Dict()), seed, nothing), res_...)   # none on the recorded history
+            @printf("       deployed sd %s | max |corr(Σ) - corr(clean residual)| %.3f\n", fmt3(sd),
+                    maximum(abs, corrof_(S) .- res_[:clean].corr_res))
+            flush(stdout)
+        end
+    end
+    jldsave(joinpath(TO_folder, envc("ESCORE_OUT", "step3/es_check/escore") * ".jld2"); out, common, Sigma_common = Sc,
+            M = Mmc, N, skip = SKIP, target_scale = TARGET_SCALE, so, mo, sigma = ESC_SIG)
+    exit()
+end
+
+# ==================================================================================================
+# RIKFLOW_CNN_RESCORE = <run>[,<run>...] (card stage1_retrain.md; plan decisions D1, D2, D3): scores only, no fit, for runs
+# of THIS call's recipe (architecture, skip, target scale, stage 1, loss: checked), so the call sets the recipe's env.
+# Every seed's STAGE-1 network on the validation rows (8.2-10 TU) against its stage-1 target -- nothing from 10-100 TU --
+# with the Gaussian it deploys at stage 1, RIKFLOW_CNN_RESCORE_DEPLOY =
+#   head      the stage-1 head's Σ (the CRPS's diagonal: independent draws),
+#   headcorr  the stage-1 head's sds with the correlation of its S_fit (the correlated energy-score versions (i), (ii)),
+#   sfit      its S_fit (a fixed-Σ run: its own residual under its injected noise; a recorded-history run: its MVG),
+# all fitted on the fit rows (1-8.2 TU). Scored on the recorded history (`clean`) and with that Gaussian's noise in every
+# window's history (`own`), from SHARED standard normals (the history's and RIKFLOW_CNN_RESCORE_M = 64 draws: the same for
+# every run and seed, so seeds and the members of a pair meet the same draws): per QoI the RMSE of the mean, the CRPS
+# (closed form) and their sums (the RMSE and CRPS losses), the NLL, the fair energy score and the variogram score.
+# V107: along the run's OWN validation path (its seed's fixed draws) the loss it trained on reproduces its stored
+# validation loss (RMSE, CRPS and energy-score losses). Writes TO_LSTM/<RIKFLOW_CNN_RESCORE_OUT>.jld2.
+# ==================================================================================================
+const CRESCORE = envc("RESCORE", "")
+if !isempty(CRESCORE)
+    rdep = Symbol(envc("RESCORE_DEPLOY", "none"))
+    rdep in (:head, :headcorr, :sfit) || error("RIKFLOW_CNN_RESCORE_DEPLOY must be head, headcorr or sfit; got $rdep")
+    rdep === :sfit || CLOSS in (:crps, :nll, :es, :es_diag) || error("RESCORE_DEPLOY = $rdep needs a head; LOSS = $CLOSS")
+    Mr = parse(Int, envc("RESCORE_M", "64"))
+    nva = ncol - ntr
+    Ehr = randn(Xoshiro(20261127), nq, cfg.h * nva)              # the history's standard normals: shared
+    Edr = randn(Xoshiro(20261128), nq, nva * Mr)                 # the draws' standard normals: shared
+    Zvr = Float64.(Xc[:, (ntr + 1):end])
+    Yvr = CSTAGE1 === :heldout_skip ? S1H.Yva : Yva              # the stage-1 target (held-out skip: its residual)
+    fmtr(v) = join((@sprintf("%.4f", x) for x in v), " ")
+    "Scores of the mean `mu` against `Y` under the Gaussian of factor `Ld` (sds `sd`, Σ `S`), `Mr` shared draws."
+    function rscore(mu, Y, S, Ld, sd)
+        rr = Y .- mu
+        X = reshape(repeat(mu, 1, Mr) .+ Ld * Edr, nq, nva, Mr)
+        crps_q = vec(mean(RF.crps_gaussian.(0.0, sd, rr); dims = 2))
+        return (; rmse_q = rmsq(rr), rmse = sum(rmsq(rr)), crps_q, crps = sum(crps_q), nll = gnll(rr, S),
+                es = RF.energy_fair_samples(X, Y), vs = vs_samples(X, Y))
+    end
+    outr = Dict{String,Any}()
+    for run in String.(split(CRESCORE, ","))
+        F = load(joinpath(TO_folder, run, "fits.jld2"))
+        F["loss"] === CLOSS && get(F, "innoise", :none) === CINN && get(F, "innoise_diag", false) == INN_DIAG ||
+            error("RESCORE: $run (loss $(F["loss"]), innoise $(get(F, "innoise", :none))) is not this call's recipe")
+        for ((C, lr, wd, seed), r) in sort(collect(F["res"]); by = first)
+            model = mkmodel(C)
+            prd(Z) = Float64.(first(model(modelin(lagtensor(Z)...), r.ps.net, r.st)))
+            Sfit = sfit_recompute(F, r, C, seed)               # checked against the stored one (V106) where it is stored
+            if haskey(r, :S_fit)
+                (e = maximum(abs, r.S_fit .- Sfit) / maximum(diag(Sfit))) < 1e-5 || error("V106: $run seed $seed: S_fit off by $e")
+            end
+            S = if rdep === :sfit
+                Sfit
+            else
+                Lh = head_L(r.ps.head)
+                Sh = Lh * Lh'
+                rdep === :head ? Sh : (d = sqrt.(diag(Sh)); Matrix(Symmetric(d .* corrof_(Sfit) .* d')))
+            end
+            Ld, sd = cov_factor(S), sqrt.(diag(S))
+            clean = rscore(prd(Zvr), Yvr, S, Ld, sd)
+            dx = window_noise(eta_from(Ld, Ehr))
+            own = rscore(prd(Zvr .+ P * dx), Yvr .- s1h_dy(dx), S, Ld, sd)
+            # V107: the run's own validation loss, along its own validation path (its seed's fixed draws)
+            Li = CINN === :none ? nothing : CINN === :fixed ? cov_factor(r.noisy.Sinj) :
+                 (L = head_L(r.ps.head); INN_DIAG ? diag_factor(L) : L)
+            Zo, Yo = if Li === nothing
+                Zvr, Yvr
+            else
+                dxo = window_noise(eta_from(Li, randn(Xoshiro(seed + 104729), nq, cfg.h * nva)))
+                Zvr .+ P * dxo, Yvr .- s1h_dy(dxo)
+            end
+            muo = prd(Zo)
+            v107 = CLOSS === :rmse ? rmse_sum(muo, Yo) : CLOSS === :crps ? Float64(head_crps(r.ps.head.bd, muo .- Yo)) :
+                   ESL ? Float64(es_loss(r.ps.head, muo, Yo, randn(Xoshiro(seed + 271829), T, nq, nva * ES_MVAL))) : NaN
+            isnan(v107) || (e7 = abs(v107 - r.val_loss) / abs(r.val_loss)) < 1e-4 ||
+                error("V107: $run seed $seed: the validation loss recomputed $v107, stored $(r.val_loss)")
+            outr["$run|$seed"] = (; run, seed, wd, loss = CLOSS, deploy = rdep, Sigma = S, S_fit = Sfit, clean, own,
+                                  val_loss = r.val_loss, best_update = r.best_update, v107)
+            for (lab, s_) in ((:clean, clean), (:own, own))
+                @printf("rescore %-40s wd %-4g seed %d %-5s | RMSE %.4f [%s] | CRPS %.4f | NLL %.3f | ES %.4f | VS %.4f\n",
+                        run, wd, seed, lab, s_.rmse, fmtr(s_.rmse_q), s_.crps, s_.nll, s_.es, s_.vs)
+            end
+            @printf("        deployed (%s) sd %s | own val loss %.5f, recomputed %.5f (V107)\n", rdep, fmtr(sd), r.val_loss, v107)
+            flush(stdout)
+        end
+    end
+    rout = joinpath(TO_folder, envc("RESCORE_OUT", "step3/stage1/rescore/rescore") * ".jld2")
+    mkpath(dirname(rout))
+    jldsave(rout; out = outr, M = Mr, nva, deploy = rdep, skip = SKIP, target_scale = TARGET_SCALE, so, mo, loss = CLOSS)
+    exit()
+end
+
 """
 BLOCK (RIKFLOW_CNN_BLOCK_K / _LAMBDA): one block of CBK consecutive rows (of the first `nrows`) drawn from `brng`,
 clean (INNOISE = none) or with its own window noise of the current head / fixed Σ (`Linj`, as the batches), the
@@ -544,7 +994,7 @@ function fit_cnn(C, lr, wd, seed)
     model = mkmodel(C)
     net, st = Lux.setup(rng, model)
     skip_start!(net)
-    ps = todev((; net, head = head_init(seed), dag_extra()...))
+    ps = todev((; net, head = head_init(seed; S = CSTAGE1 === :heldout_skip ? SKIP_S1.Sigma : nothing), dag_extra()...))
     st = todev(st)
     rule = wd > 0 ? Optimisers.AdamW(T(lr), (T(0.9), T(0.999)), T(wd); couple = true) : Optimisers.Adam(T(lr))
     opt = Optimisers.setup(rule, ps)
@@ -554,22 +1004,35 @@ function fit_cnn(C, lr, wd, seed)
     CLOSS in (:mse, :rmse) && Optimisers.freeze!(opt.head)
     CLOSS === :crps && Optimisers.freeze!(opt.head.Araw)
     out(p, A, Q) = first(model(modelin(A, Q), p.net, st))
-    loss(p, A, Q, Y) = CLOSS === :mse ? T(0.5) * sum(abs2, out(p, A, Q) .- Y) / size(Y, 2) :
+    # LOSS = es / es_diag: `E` holds the head's standard normals (ES_M per row in training, ES_MVAL fixed for validation)
+    loss(p, A, Q, Y, E = nothing) = ESL ? es_loss(p.head, out(p, A, Q), Y, E) :
+                       CLOSS === :mse ? T(0.5) * sum(abs2, out(p, A, Q) .- Y) / size(Y, 2) :
                        CLOSS === :rmse ? rmse_sum(out(p, A, Q), Y) :
                        CLOSS === :crps ? head_crps(p.head.bd, out(p, A, Q) .- Y) : head_nll(p.head, out(p, A, Q) .- Y)
+    # STAGE1 = heldout_skip: stage 1's target and the noise response are the refitted skip's (`S1H`, `s1h_dy`)
+    Yt, Yv = CSTAGE1 === :heldout_skip ? (S1H.Ytr, S1H.Yva) : (Ytr, Yva)
+    Ytd, Yvd = CSTAGE1 === :heldout_skip ? (S1H.Ytr_d, S1H.Yva_d) : (Ytr_d, Yva_d)
+    Yf1 = CSTAGE1 === :heldout_skip ? S1H.Yf : Yf
+    # ES: the draws' own stream (the other streams untouched), and ONE fixed set of validation draws
+    erng = Xoshiro(seed + 314159)
+    Ees = ESL ? randn(Xoshiro(seed + 271829), T, nq, (ncol - ntr) * ES_MVAL) : nothing
     # INNOISE: the injected Σ's factor (INNOISE = head: the head's, read at every use), the noise's own stream,
     # and one fixed draw for the validation rows
-    Sinj, src = inj_sigma(seed)
-    CINN === :head && (src = "the learned head (stop-gradient), started at " * (CHEAD === :inj ? src : string(CHEAD)))
+    Sinj, src = HELDOUT_FIXED ? s1_inj_sigma(seed) : inj_sigma(seed)
+    CINN === :head && (src = "the learned head (stop-gradient$(INN_DIAG ? ", its sds only" : "")), started at " *
+                             (CHEAD === :inj ? src : string(CHEAD)))
     Linj = Sinj === nothing ? nothing : cov_factor(Sinj)
     nrng = Xoshiro(seed + 7919)
     Eva = randn(Xoshiro(seed + 104729), nq, cfg.h * (ncol - ntr))
     val_eta(p) = eta_from(inj_factor(p, Linj), Eva)
     val_in(p) = CINN === :none ? (Ava_d, Qva_d) : DEVF.(noisy_tensor(Xc[:, (ntr + 1):end], val_eta(p)))
     # SKIP under noise: the target minus the skip's response to the same window noise
-    val_y(p) = CINN === :none || SKIPK === nothing ? Yva_d : DEVF(T.(Yva .- skip_dy(window_noise(val_eta(p)))))
+    val_y(p) = CINN === :none || SKIPK === nothing ? Yvd : DEVF(T.(Yv .- s1h_dy(window_noise(val_eta(p)))))
     # DAGGER: + rho x the rollout validation rows' CRPS (clean, the current head)
-    vloss(p) = Float64(loss(p, val_in(p)..., val_y(p))) + dag_vstop(p, out)
+    vloss(p) = Float64(loss(p, val_in(p)..., val_y(p), Ees)) + dag_vstop(p, out)
+    # VAL_PAIRED: parameters `p` under the window noise of parameters `pn` (INNOISE = head: `pn`'s head)
+    vloss_at(p, pn) = Float64(loss(p, val_in(pn)..., val_y(pn), Ees)) + dag_vstop(p, out)
+    PAIRED = VAL_PAIRED && CINN === :head
     # BLOCK: one block of CBK consecutive fit rows per update, from its own stream (start and window noise)
     brng = Xoshiro(seed + 4243)
     bpen(p, A, Q, Y) = T(CBL) * sum(abs2, sum(out(p, A, Q) .- Y; dims = 2) ./ size(Y, 2))
@@ -581,42 +1044,45 @@ function fit_cnn(C, lr, wd, seed)
     dbatch(R) = (c = rand(drng, 1:R.n, CST.batch); (R.A_d[:, :, c], R.Q_d[:, c], R.Y_d[:, c]))
     best = (; val = vloss(ps), ps = deepcopy(ps), update = 0)
     # fit: 0.5 SSE on the clean fit rows at each validation, the training curve next to the validation one
-    hist = (; update = Int[], val = Float64[], lr = Float64[], fit = Float64[])
+    hist = (; update = Int[], val = Float64[], lr = Float64[], fit = Float64[], valb = Float64[])   # valb: PAIRED's best
     cur, since_best, since_decay, upd, stop = T(lr), 0, 0, 0, :cap
     nb = fld(ntr, CST.batch)
     while upd < CST.max_updates
         idxs = shuffle(rng, 1:ntr)
         for k in 1:nb
             c = idxs[((k - 1) * CST.batch + 1):(k * CST.batch)]
+            Eb = ESL ? randn(erng, T, nq, length(c) * ES_M) : nothing
             g = if CINN === :none
                 if CBLOCK
                     bb = bblock(ps)
-                    Zygote.gradient(p -> loss(p, Atr_d[:, :, c], Qtr_d[:, c], Ytr_d[:, c]) + bpen(p, bb...), ps)[1]
+                    Zygote.gradient(p -> loss(p, Atr_d[:, :, c], Qtr_d[:, c], Ytd[:, c], Eb) + bpen(p, bb...), ps)[1]
                 else
-                    Zygote.gradient(p -> loss(p, Atr_d[:, :, c], Qtr_d[:, c], Ytr_d[:, c]), ps)[1]
+                    Zygote.gradient(p -> loss(p, Atr_d[:, :, c], Qtr_d[:, c], Ytd[:, c], Eb), ps)[1]
                 end
             else
                 # the noisy batch is built before the gradient: a constant to it (stop-gradient for INNOISE = head)
                 eb = draw_window_eta(nrng, inj_factor(ps, Linj), length(c))
                 Ab, Qb = DEVF.(noisy_tensor(Xc[:, c], eb))
-                Yb = SKIPK === nothing ? Ytr_d[:, c] : DEVF(T.(Ytr[:, c] .- skip_dy(window_noise(eb))))
+                Yb = SKIPK === nothing ? Ytd[:, c] : DEVF(T.(Yt[:, c] .- s1h_dy(window_noise(eb))))
                 if CBLOCK
                     bb = bblock(ps)
-                    Zygote.gradient(p -> loss(p, Ab, Qb, Yb) + bpen(p, bb...), ps)[1]
+                    Zygote.gradient(p -> loss(p, Ab, Qb, Yb, Eb) + bpen(p, bb...), ps)[1]
                 elseif DAG
                     db = dbatch(DAGTR)
-                    Zygote.gradient(p -> loss(p, Ab, Qb, Yb) + dpen(p, db...), ps)[1]
+                    Zygote.gradient(p -> loss(p, Ab, Qb, Yb, Eb) + dpen(p, db...), ps)[1]
                 else
-                    Zygote.gradient(p -> loss(p, Ab, Qb, Yb), ps)[1]
+                    Zygote.gradient(p -> loss(p, Ab, Qb, Yb, Eb), ps)[1]
                 end
             end
             opt, ps = Optimisers.update(opt, ps, g)
             upd += 1
             upd % CST.val_every == 0 || continue
             v = vloss(ps)
+            vb = PAIRED ? vloss_at(best.ps, ps) : best.val              # the best so far under the current noise
             push!(hist.update, upd); push!(hist.val, v); push!(hist.lr, cur)
-            push!(hist.fit, 0.5 * sum(abs2, Ytr .- Float64.(Array(out(ps, Atr_d, Qtr_d)))) / ntr)
-            if v < best.val
+            push!(hist.fit, 0.5 * sum(abs2, Yt .- Float64.(Array(out(ps, Atr_d, Qtr_d)))) / ntr)
+            PAIRED && push!(hist.valb, vb)
+            if v < vb
                 best = (; val = v, ps = deepcopy(ps), update = upd)
                 since_best, since_decay = 0, 0
             else
@@ -638,17 +1104,17 @@ function fit_cnn(C, lr, wd, seed)
     end
     pb = best.ps
     pred(A, Q; p = pb) = Float64.(Array(out(p, A, Q)))
-    rtr, rva = Ytr .- pred(Atr_d, Qtr_d), Yva .- pred(Ava_d, Qva_d)
-    ho_ratio = rmsq(Yf[:, HO] .- pred(Aho_d, Qho_d)) ./ ls_ho
-    ho_ratio1 = rmsq(Yf[:, HO] .- pred(Aho_d, Qho_d)) ./ ls1_ho     # against LinReg1 (h = 5)
+    rtr, rva = Yt .- pred(Atr_d, Qtr_d), Yv .- pred(Ava_d, Qva_d)
+    ho_ratio = rmsq(Yf1[:, HO] .- pred(Aho_d, Qho_d)) ./ ls_ho
+    ho_ratio1 = rmsq(Yf1[:, HO] .- pred(Aho_d, Qho_d)) ./ ls1_ho     # against LinReg1 (h = 5)
     # the last iterate too: with NOSTOP the best and the last can be far apart
-    rva_last = Yva .- pred(Ava_d, Qva_d; p = ps)
+    rva_last = Yv .- pred(Ava_d, Qva_d; p = ps)
     last = (; val = vloss(ps), half_sse = 0.5 * sum(abs2, rva_last) / size(rva_last, 2),
-            ho_ratio = rmsq(Yf[:, HO] .- pred(Aho_d, Qho_d; p = ps)) ./ ls_ho,
-            fit_ratio = rmsq(Ytr .- pred(Atr_d, Qtr_d; p = ps)) ./ ls_fit)
+            ho_ratio = rmsq(Yf1[:, HO] .- pred(Aho_d, Qho_d; p = ps)) ./ ls_ho,
+            fit_ratio = rmsq(Yt .- pred(Atr_d, Qtr_d; p = ps)) ./ ls_fit)
     fit_ratio = rmsq(rtr) ./ ls_fit                                   # the best iterate on its fit rows
     crps_refit = crps_eval(rva, vec(std(rtr; dims = 2)))
-    head_ratio = CLOSS in (:nll, :crps) ? head_sd(pb.head) ./ rmsq(rva) : fill(NaN, nq)
+    head_ratio = CLOSS in (:nll, :crps, :es, :es_diag) ? head_sd(pb.head) ./ rmsq(rva) : fill(NaN, nq)
     # INNOISE: the same scores with the window noise, the network under its injected Σ (INNOISE = head: its best
     # iterate's head) and least squares under its own (common standard normals); and the network's noisy residual
     # on the fit rows over the injected Σ, the outer loop's fixed-point check (1 = self-consistent). Also the
@@ -661,18 +1127,21 @@ function fit_cnn(C, lr, wd, seed)
         E = randn(Xoshiro(seed + 31), nq, cfg.h * length(HO))
         # SKIP: every noisy prediction plus the skip's response to its window noise (least squares' too: the full
         # least-squares model is the skip plus Cls)
-        yh = pred(DEVF.(noisy_tensor(Xf[:, HO], eta_from(Lb, E)))...) .+ skip_dy(window_noise(eta_from(Lb, E)))
+        yh = pred(DEVF.(noisy_tensor(Xf[:, HO], eta_from(Lb, E)))...) .+ s1h_dy(window_noise(eta_from(Lb, E)))
         lh = Cls' * (Xr64[:, HO] .+ window_noise(eta_from(LLS_INJ, E))) .+ skip_dy(window_noise(eta_from(LLS_INJ, E)))
         lv = Cls' * (Rva_ .+ window_noise(eta_from(LLS_INJ, Eva))) .+ skip_dy(window_noise(eta_from(LLS_INJ, Eva)))
         Et = randn(Xoshiro(seed + 61), nq, cfg.h * ntr)
-        rtr_n = Ytr .- pred(DEVF.(noisy_tensor(Xc[:, 1:ntr], eta_from(Lb, Et)))...) .- skip_dy(window_noise(eta_from(Lb, Et)))
-        rva_n = (SKIPK === nothing ? Yva : Yva .- skip_dy(window_noise(val_eta(pb)))) .- pred(val_in(pb)...)
+        rtr_n = Yt .- pred(DEVF.(noisy_tensor(Xc[:, 1:ntr], eta_from(Lb, Et)))...) .- s1h_dy(window_noise(eta_from(Lb, Et)))
+        rva_n = (SKIPK === nothing ? Yv : Yv .- s1h_dy(window_noise(val_eta(pb)))) .- pred(val_in(pb)...)
         (; src, Sinj = Sb, val_half_sse = 0.5 * sum(abs2, rva_n) / size(Yva, 2),
          ls_val_half_sse = 0.5 * sum(abs2, Yva .- lv) / size(Yva, 2),
          nll_refit = gnll(rva_n, cov(permutedims(rtr_n))), crps_refit = crps_eval(rva_n, vec(std(rtr_n; dims = 2))),
-         ho_ratio = rmsq(Yf[:, HO] .- yh) ./ rmsq(Yf[:, HO] .- lh), sd_fit_over_inj = sqrt.(diag(mom0(rtr_n)) ./ diag(Sb)))
+         ho_ratio = rmsq(Yf1[:, HO] .- yh) ./ rmsq(Yf[:, HO] .- lh), sd_fit_over_inj = sqrt.(diag(mom0(rtr_n)) ./ diag(Sb)))
     end
-    return (; ps = Lux.fmap(Array, pb), st = Lux.fmap(Array, st), device = CDEV, ho_ratio1, h = cfg.h, val_loss = best.val,
+    # S_fit (card stage1_retrain.md): the stage-1 residual's Σ on the fit rows under the noise it trained with -- the next
+    # round's stage-1 injection (INNOISE_S1 = heldout), the stage-1 refitted correlation and MVG of RESCORE
+    S_fit = stage1_sfit((A, Q) -> pred(DEVF(A), DEVF(Q)), Yt, CINN === :none ? nothing : inj_factor(pb, Linj), seed)
+    return (; ps = Lux.fmap(Array, pb), st = Lux.fmap(Array, st), device = CDEV, ho_ratio1, h = cfg.h, val_loss = best.val, S_fit,
             dag_val = DAG ? dag_vloss(pb, out) : NaN, dag_vstop = DAG ? dag_vstop(pb, out) : 0.0, val_half_sse = 0.5 * sum(abs2, rva) / size(rva, 2),
             nll_refit = gnll(rva, cov(permutedims(rtr))), crps_refit, head_ratio, ho_ratio, best_update = best.update, updates = upd,
             stop, nparams = Lux.parameterlength(model), loss = CLOSS, head = CHEAD, input = CINPUT, seq = CSEQ, act = CACT,
@@ -702,9 +1171,12 @@ function refit_cnn(C, lr, wd, seed, hist, nupd; Linj = nothing)
     CLOSS in (:mse, :rmse) && Optimisers.freeze!(opt.head)
     CLOSS === :crps && Optimisers.freeze!(opt.head.Araw)
     out(p, A, Q) = first(model(modelin(A, Q), p.net, st))
-    loss(p, A, Q, Y) = CLOSS === :mse ? T(0.5) * sum(abs2, out(p, A, Q) .- Y) / size(Y, 2) :
+    # LOSS = es / es_diag: `E` holds the head's standard normals (ES_M per row in training, ES_MVAL fixed for validation)
+    loss(p, A, Q, Y, E = nothing) = ESL ? es_loss(p.head, out(p, A, Q), Y, E) :
+                       CLOSS === :mse ? T(0.5) * sum(abs2, out(p, A, Q) .- Y) / size(Y, 2) :
                        CLOSS === :rmse ? rmse_sum(out(p, A, Q), Y) :
                        CLOSS === :crps ? head_crps(p.head.bd, out(p, A, Q) .- Y) : head_nll(p.head, out(p, A, Q) .- Y)
+    erng = Xoshiro(seed + 314159)                       # ES: the draws' own stream
     # the rate stage 1 used at update u: recorded at the first validation at or after u (before any decay
     # that validation triggered), as the MLP tool's `lr_at`
     lr_at(u) = T(hist.lr[searchsortedfirst(hist.update, u)])
@@ -726,12 +1198,13 @@ function refit_cnn(C, lr, wd, seed, hist, nupd; Linj = nothing)
             l = lr_at(upd + 1)
             l == cur || (Optimisers.adjust!(opt, l); cur = l)
             c = idxs[((k - 1) * CST.batch + 1):(k * CST.batch)]
+            Eb = ESL ? randn(erng, T, nq, length(c) * ES_M) : nothing
             g = if CINN === :none
                 if CBLOCK
                     bb = bblock(ps)
-                    Zygote.gradient(p -> loss(p, Aall_d[:, :, c], Qall_d[:, c], Yall_d[:, c]) + bpen(p, bb...), ps)[1]
+                    Zygote.gradient(p -> loss(p, Aall_d[:, :, c], Qall_d[:, c], Yall_d[:, c], Eb) + bpen(p, bb...), ps)[1]
                 else
-                    Zygote.gradient(p -> loss(p, Aall_d[:, :, c], Qall_d[:, c], Yall_d[:, c]), ps)[1]
+                    Zygote.gradient(p -> loss(p, Aall_d[:, :, c], Qall_d[:, c], Yall_d[:, c], Eb), ps)[1]
                 end
             else
                 eb = draw_window_eta(nrng, inj_factor(ps, Linj), length(c))
@@ -739,12 +1212,12 @@ function refit_cnn(C, lr, wd, seed, hist, nupd; Linj = nothing)
                 Yb = SKIPK === nothing ? Yall_d[:, c] : DEVF(T.(Float64.(dat.Yc[:, c]) .- skip_dy(window_noise(eb))))
                 if CBLOCK
                     bb = bblock(ps)
-                    Zygote.gradient(p -> loss(p, Ab, Qb, Yb) + bpen(p, bb...), ps)[1]
+                    Zygote.gradient(p -> loss(p, Ab, Qb, Yb, Eb) + bpen(p, bb...), ps)[1]
                 elseif DAG
                     db = dbatch(DAGALL)
-                    Zygote.gradient(p -> loss(p, Ab, Qb, Yb) + dpen(p, db...), ps)[1]
+                    Zygote.gradient(p -> loss(p, Ab, Qb, Yb, Eb) + dpen(p, db...), ps)[1]
                 else
-                    Zygote.gradient(p -> loss(p, Ab, Qb, Yb), ps)[1]
+                    Zygote.gradient(p -> loss(p, Ab, Qb, Yb, Eb), ps)[1]
                 end
             end
             opt, ps = Optimisers.update(opt, ps, g)
@@ -819,6 +1292,20 @@ if GEN
     GEN_HIST in (:recorded, :own, :owntot) || error("RIKFLOW_CNN_GEN_HIST must be recorded, own or owntot; got $GEN_HIST")
     const GEN_OWN = GEN_HIST in (:own, :owntot)
     const GEN_TOT = GEN_HIST === :owntot
+    # RIKFLOW_CNN_GEN_HIST_DIAG = 1 (Rik, 2026-11-26: "two ways of fitting the history noise; a full mvg fit ... and one
+    # that only fits the diagonal (like in the other networks case)"; GEN_HIST = owntot): the injected noise keeps only
+    # the sds of the generator's average total sample covariance, independent per QoI (`diag_factor`).
+    const GEN_HDIAG = envc("GEN_HIST_DIAG", "0") == "1"
+    GEN_HDIAG && !GEN_TOT && error("RIKFLOW_CNN_GEN_HIST_DIAG = 1 is for GEN_HIST = owntot")
+    # RIKFLOW_CNN_GEN_TOT_REFRESH = epoch (Rik, 2026-11-28: "refit them with trainin gnoise resampled every epoch"; GEN_HIST
+    # = owntot): the injected total factor is refreshed at the start of every epoch as well (stage 1: every 11 updates on
+    # 1-8.2 TU; the refit: every 14), not only every val_every updates (the default, val). Without L the random start's
+    # spread is far below the trained one, and with the default the first 100 updates (at best update 100 the whole
+    # refit) ran with the start's factor. Off, the fit is unchanged bit for bit (the factor's draws have their own seed).
+    const GEN_TOT_REFRESH = Symbol(envc("GEN_TOT_REFRESH", "val"))
+    GEN_TOT_REFRESH in (:val, :epoch) || error("RIKFLOW_CNN_GEN_TOT_REFRESH must be val or epoch; got $GEN_TOT_REFRESH")
+    const GEN_TOT_EPOCH = GEN_TOT_REFRESH === :epoch
+    GEN_TOT_EPOCH && !GEN_TOT && error("RIKFLOW_CNN_GEN_TOT_REFRESH = epoch is for GEN_HIST = owntot")
     # Card step5_reach_k1a.md (Rik 2026-11-13: "let the step 5 agent try to at least reach the performance of step 4"):
     #   RIKFLOW_CNN_GEN_LFIX = 1: L is frozen at L0 (its gradient dropped; with GEN_NETSKIP: k1a's Σ);
     #   RIKFLOW_CNN_GEN_CENTRE = 1: the network's output is CENTRED on ε, g(z, q*, ε) - g(z, q*, 0), so at ε = 0 the closure is
@@ -837,7 +1324,25 @@ if GEN
     const GEN_SCORE = Symbol(envc("GEN_SCORE", "energy"))
     GEN_SCORE in (:energy, :crps) || error("RIKFLOW_CNN_GEN_SCORE must be energy or crps; got $GEN_SCORE")
     "The generator's training and validation score of samples `X` (N_Q x B x M) against `Y`."
-    gen_score(X, Y) = GEN_SCORE === :energy ? RF.energy_fair_samples(X, Y) : RF.crps_fair_samples(X, Y)
+    # RIKFLOW_CNN_GEN_NOL = 1 (card es_check.md, run list item 7; Rik 2026-11-25: "please try to train a generator without
+    # the Lz noise branch (we need this to defend that we use that branch)"): L is 0 and never trained, so every bit of
+    # spread comes from the draws entering the network. Needs GEN_OUTINIT = random: with a zero output layer all draws
+    # give the same sample, a zero distance, and sqrt's gradient there is infinite. The energy score then uses a guarded
+    # distance sqrt(|d|^2 + 1e-12) (the default path is untouched), and any non-finite loss stops the fit.
+    const GEN_NOL = envc("GEN_NOL", "0") == "1"
+    "The fair energy score with the guarded distance (GEN_NOL), else as `RF.energy_fair_samples`."
+    function energy_fair_guarded(X, Y)
+        nq_, B, M = size(X)
+        dd(Z) = sqrt.(sum(abs2, Z; dims = 1) .+ eltype(X)(1e-12))
+        a = sum(dd(X .- Y)) / M
+        g = zero(eltype(X))
+        for m in 1:(M - 1), mp in (m + 1):M
+            g += sum(dd(X[:, :, m] .- X[:, :, mp]))
+        end
+        return (a - g / (M * (M - 1))) / B
+    end
+    gen_score(X, Y) = GEN_SCORE === :energy ? (GEN_NOL ? energy_fair_guarded(X, Y) : RF.energy_fair_samples(X, Y)) :
+                      RF.crps_fair_samples(X, Y)
     GEN_M >= 2 && GEN_MVAL >= 2 && GEN_MCHK >= 2 && GEN_MREC >= 2 || error("GEN_M, GEN_MVAL, GEN_MCHK, GEN_MREC must be >= 2")
     # Σ of the skip LinReg in the network's standardised target (its draw is σ_out ⊙ (μ + chol(Σ) ε) raw, and
     # the target is (raw - mo) / so with mo = σ_out ⊙ μ)
@@ -845,7 +1350,7 @@ if GEN
     const GEN_K = !GEN_NET ? nothing : let
         Fk = load(joinpath(TO_folder, GEN_NETSKIP, "fits.jld2"))
         Pk = load(joinpath(TO_folder, GEN_NETSKIP, "pred.jld2"))
-        (Fk["K"], Fk["D"], Fk["input"], Fk["seq"], Fk["act"]) == (K, D, CINPUT, CSEQ, CACT) ||
+        (Fk["K"], Fk["D"], get(Fk, "ndense", 2), Fk["input"], Fk["seq"], Fk["act"]) == (K, D, NDENSE, CINPUT, CSEQ, CACT) ||
             error("GEN_NETSKIP: $GEN_NETSKIP has K, D, input, seq, act = $((Fk["K"], Fk["D"], Fk["input"], Fk["seq"], Fk["act"]))")
         Pk["cols"] == cols || error("GEN_NETSKIP: $(GEN_NETSKIP)'s pred.jld2 is on other record columns")
         get(Pk, "innoise", :none) === :head && Pk["loss"] === :crps ||
@@ -913,47 +1418,10 @@ if GEN
     const GEN_HELD = GEN_S1MODE != "skip"                             # stage 1 held out (either construction)
     const GEN_HSKIP = GEN_S1MODE == "heldout_skip"
     GEN_NET && GEN_S1MODE != "skip" && error("GEN_NETSKIP: stage 1 is the step-4 run's own stage-1 network (GEN_STAGE1 = skip)")
-    """
-    A white LinReg's (`TO_LRS/<name>/LinReg.jld2`) predicted correction (raw) on the record columns of the skip, and
-    its MVG mean (raw) and Σ (its scaled units), as step3_data.jl's SKIPQ computes the skip's.
-    """
-    function gen_linreg_pred(name)
-        d1 = load(joinpath(TO_folder, "..", "TO_LRS", name, "LinReg.jld2"))
-        s1, hl1 = d1["scaling"].in_scaling, d1["hist_len"]
-        hl1 == SKIPQ.hl || error("$name: history $hl1, the skip's $(SKIPQ.hl)")
-        hs = RF.HistorySpec(; h = hl1, n_qoi = nq, hist_var = :q_star_q, include_predictor = true)
-        a0, b0 = cfg.train_range[1], size(rec.q_star, 2)
-        X, _, st = RF.build_history(hs, RF.scale_input(rec.q_star[:, a0:b0], s1), RF.scale_input(rec.q[:, a0:(b0 + 1)], s1))
-        X = Float64.(X)
-        cs = (a0 - 1) .+ st
-        cs[1] == SKIPQ.first && cs[end] == SKIPQ.last || error("$name: steps $(cs[1])-$(cs[end]), the skip's $(SKIPQ.first)-$(SKIPQ.last)")
-        sg1 = vec(s1.sigma)
-        pred = permutedims((X * permutedims(Matrix{Float64}(d1["c"])) .- X[:, 1:nq]) .* sg1')
-        sgo1 = vec(d1["scaling"].out_scaling.sigma)
-        # its linear response to a regressor perturbation dx in `dat`'s scaling (raw), as step3_data.jl's SKIPK
-        fsd = vcat(repeat(vec(dat.scaling.in_scaling.sigma), 2cfg.h + 1), 1.0)
-        K1 = Diagonal(sg1) * Matrix{Float64}(d1["c"]) * Diagonal(fsd ./ vcat(repeat(sg1, 2cfg.h + 1), 1.0))
-        return (; d = d1, pred, mu_raw = sgo1 .* Vector{Float64}(mean(d1["stoch_distr"])),
-                Sigma = Matrix{Float64}(cov(d1["stoch_distr"])), sgo = sgo1, K = K1)
-    end
-    const GEN_S1 = !GEN_HSKIP ? nothing : let
-        own = gen_linreg_pred(SKIP)                                   # the function, checked on the skip itself
-        maximum(abs, own.pred .- SKIPQ.pred) <= 1e-12 * maximum(abs, SKIPQ.pred) ||
-            error("gen_linreg_pred does not reproduce the skip's own predictions")
-        maximum(abs, own.K .- SKIPK) <= 1e-12 * maximum(abs, SKIPK) || error("gen_linreg_pred's response is not SKIPK")
-        s = gen_linreg_pred(SKIP * "_s1")
-        s.d["s1_fit_rows"] == (cols_tr[1], cols_tr[ntr]) ||
-            error("$(SKIP)_s1 was fitted on rows $(s.d["s1_fit_rows"]), stage 1 fits $((cols_tr[1], cols_tr[ntr]))")
-        # in the network's standardised target, at record column n: (stage-1 skip + its MVG mean - skip - mo) / so
-        off = (s.pred .+ s.mu_raw .- SKIPQ.pred .- mo) ./ so
-        # its response checked against its own predictions on pairs of record steps (as step3_data.jl's SKIPK)
-        let ra = 1:200, rb = 1001:1200, ca = cols_tr[ra], cb = cols_tr[rb], at(c) = c .- SKIPQ.first .+ 1
-            lhs = s.pred[:, at(ca)] .- s.pred[:, at(cb)]
-            rhs = s.K * (Float64.(dat.Xc[:, ra]) .- Float64.(dat.Xc[:, rb])) .- (rec.q_star[:, ca] .- rec.q_star[:, cb])
-            (e = maximum(abs, lhs .- rhs) / maximum(abs, lhs)) < 1e-8 || error("$(SKIP)_s1: linear response off by $e")
-        end
-        (; off, Sigma = Diagonal(s.sgo ./ so) * s.Sigma * Diagonal(s.sgo ./ so), prov = s.d["s1_provenance"], K = s.K)
-    end
+    # the refitted skip (`<SKIP>_s1`) and its checks: built once above (`s1_linreg_pred`, `SKIP_S1`; card es_check.md moved
+    # them out of this block, unchanged, so that the head path's STAGE1 = heldout_skip shares them)
+    const gen_linreg_pred = s1_linreg_pred
+    const GEN_S1 = !GEN_HSKIP ? nothing : SKIP_S1
     "Stage 1's skip beyond the skip LinReg (standardised target) at record columns `c` (heldout_skip)."
     gen_s1off(c) = GEN_S1.off[:, c .- SKIPQ.first .+ 1]
     const GEN_SIGMA_S = GEN_HSKIP ? GEN_S1.Sigma : GEN_HELD ? mom0(Rls) : GEN_SIGMA   # stage 1's start Σ (target units)
@@ -994,8 +1462,11 @@ if GEN
     # 0"): Glorot-uniform output weights (the bias stays zero), so the network starts away from the LinReg and the
     # gradient reaches its hidden layers from the first update; the start check is then skipped
     const GEN_OUTRAND = envc("GEN_OUTINIT", "zero") == "random"
+    GEN_NOL && !GEN_OUTRAND && error("GEN_NOL = 1 needs GEN_OUTINIT = random (a zero output layer gives no spread at all)")
+    GEN_NOL && GEN_HIST === :own && error("GEN_NOL = 1 with GEN_HIST = own would inject L = 0: use owntot")
+    GEN_NOL && (GEN_LFIX || GEN_NET) && error("GEN_NOL = 1 is written for the plain generator (no LFIX, no NETSKIP)")
     envc("GEN_OUTINIT", "zero") in ("zero", "random") || error("RIKFLOW_CNN_GEN_OUTINIT must be zero or random")
-    @info "step 5 generator" SKIP GEN_NETSKIP GEN_HIST GEN_LFIX GEN_CENTRE GEN_SDCAP GEN_M GEN_MVAL GEN_MCHK GEN_MREC sd_L0 = sqrt.(diag(GEN_SIGMA)) sd_val_target = vec(std(Yva; dims = 2))
+    @info "step 5 generator" SKIP GEN_NETSKIP GEN_HIST GEN_TOT_REFRESH GEN_LFIX GEN_CENTRE GEN_SDCAP GEN_M GEN_MVAL GEN_MCHK GEN_MREC sd_L0 = sqrt.(diag(GEN_SIGMA)) sd_val_target = vec(std(Yva; dims = 2))
 end
 
 function mkmodel_gen(C)
@@ -1005,7 +1476,7 @@ function mkmodel_gen(C)
     # 🔴 the output BIAS starts at zero too: Lux's Dense default (`init_bias = nothing`) is PyTorch's uniform
     # ±1/sqrt(fan_in), so OUTINIT alone left a constant offset of up to 0.125 target sd (smoke, 2026-11-06)
     return Chain(Parallel(vcat, conv, NoOpLayer(), NoOpLayer()), Dense(nflat + 2nq => D, ACTF; init_weight = WINIT),
-                 Dense(D => D, ACTF; init_weight = WINIT),
+                 hidden_more()...,
                  Dense(D => nq; init_weight = GEN_OUTRAND ? glorot_uniform : OUTINIT, init_bias = zeros32))
 end
 "The noise skip L (lower triangular) of the parameters `p`."
@@ -1070,14 +1541,17 @@ function gen_tot_factor(model, p, st, A, Q, M, seed)
     B = size(Q, 2)
     X = Float64.(gen_samples(model, p, st, A, Q, randn(Xoshiro(seed), T, nq, B * M)))
     R = reshape(X .- mean(X; dims = 3), nq, :)
-    return Matrix(cholesky(Symmetric(R * R' ./ (B * (M - 1)))).L)
+    S = R * R' ./ (B * (M - 1))
+    GEN_NOL && (S = S + 1e-12 * I)                 # no L: the network's own spread could be singular early on
+    GEN_HDIAG && return Matrix(Diagonal(sqrt.(diag(S))))   # GEN_HIST_DIAG: its sds only
+    return Matrix(cholesky(Symmetric(S)).L)
 end
 
 function fit_gen(C, lr, wd, seed)
     rng = Xoshiro(seed)
     model = mkmodel_gen(C)
     net, st = Lux.setup(rng, model)
-    ps = (; net, L = copy(GEN_L0S))                                 # GEN_STAGE1 = heldout: least squares' Σ
+    ps = (; net, L = GEN_NOL ? zeros(T, nq, nq) : copy(GEN_L0S))  # GEN_STAGE1 = heldout: least squares' Σ; NOL: 0
     rule = wd > 0 ? Optimisers.AdamW(T(lr), (T(0.9), T(0.999)), T(wd); couple = true) : Optimisers.Adam(T(lr))
     opt = Optimisers.setup(rule, ps)
     wd > 0 && Optimisers.adjust!(opt.L; lambda = zero(T))          # no weight decay on L
@@ -1109,11 +1583,13 @@ function fit_gen(C, lr, wd, seed)
         e = maximum(abs, X0 .- reshape(GEN_L0S * E0, nq, size(Yva32, 2), :))
         e == 0 || error("the generator's start is not L0 ε: max |diff| $e")
     end
-    hist = (; update = Int[], val = Float64[], lr = Float64[])
+    hist = (; update = Int[], val = Float64[], lr = Float64[], valb = Float64[])   # valb: PAIRED's best
+    PAIRED = VAL_PAIRED && GEN_OWN                                   # own / owntot: the history noise is the model's
     cur, since_best, since_decay, upd, stop = T(lr), 0, 0, 0, :cap
     nb = fld(ntr, CST.batch)
     while upd < CST.max_updates
         idxs = shuffle(rng, 1:ntr)
+        GEN_TOT_EPOCH && upd > 0 && (Linj[] = injf(ps))           # owntot, GEN_TOT_REFRESH = epoch: every epoch too
         for k in 1:nb
             c = idxs[((k - 1) * CST.batch + 1):(k * CST.batch)]
             E = randn(nrng, T, nq, length(c) * GEN_M)
@@ -1126,14 +1602,17 @@ function fit_gen(C, lr, wd, seed)
                 Ab, Qb, Yb = Atr[:, :, c], Qtr[:, c], Ytr_g32[:, c]
             end
             g = Zygote.gradient(p -> loss(p, Ab, Qb, E, Yb), ps)[1]
-            GEN_LFIX && (g = merge(g, (; L = nothing)))                # L frozen at L0
+            (GEN_LFIX || GEN_NOL) && (g = merge(g, (; L = nothing)))   # L frozen at L0 (NOL: at 0)
             opt, ps = Optimisers.update(opt, ps, g)
             upd += 1
             upd % CST.val_every == 0 || continue
             GEN_OWN && (Linj[] = injf(ps))                          # owntot: refresh the total factor
             v = vloss(ps)
+            isfinite(v) || error("fit_gen: non-finite validation loss at update $upd (NOL = $GEN_NOL)")
+            vb = PAIRED ? vloss(best.ps) : best.val                    # val_data reads Linj[]: the current noise
             push!(hist.update, upd); push!(hist.val, v); push!(hist.lr, cur)
-            if v < best.val
+            PAIRED && push!(hist.valb, vb)
+            if v < vb
                 best = (; val = v, ps = deepcopy(ps), update = upd)
                 since_best, since_decay = 0, 0
             else
@@ -1208,7 +1687,7 @@ function refit_gen(C, lr, wd, seed, hist, nupd)
     rng = Xoshiro(seed)
     model = mkmodel_gen(C)
     net, st = Lux.setup(rng, model)
-    ps = (; net, L = copy(GEN_L0))
+    ps = (; net, L = GEN_NOL ? zeros(T, nq, nq) : copy(GEN_L0))
     rule = wd > 0 ? Optimisers.AdamW(T(lr), (T(0.9), T(0.999)), T(wd); couple = true) : Optimisers.Adam(T(lr))
     opt = Optimisers.setup(rule, ps)
     wd > 0 && Optimisers.adjust!(opt.L; lambda = zero(T))
@@ -1233,7 +1712,8 @@ function refit_gen(C, lr, wd, seed, hist, nupd)
             c = idxs[((k - 1) * CST.batch + 1):(k * CST.batch)]
             E = randn(nrng, T, nq, length(c) * GEN_M)
             if GEN_OWN                                              # the skip's own response (refit: the skip LinReg)
-                Linj[] = (GEN_TOT && upd % CST.val_every != 0) ? Linj[] : injf(ps)   # owntot: every val_every updates
+                # owntot: every val_every updates (GEN_TOT_REFRESH = epoch: and at every epoch's start)
+                Linj[] = (GEN_TOT && upd % CST.val_every != 0 && !(GEN_TOT_EPOCH && k == 1)) ? Linj[] : injf(ps)
                 eb = eta_from(Linj[], randn(hrng, nq, cfg.h * length(c)))
                 Ab, Qb = noisy_tensor(Xc[:, c], eb)
                 Yb = T.(Yall64[:, c] .- skip_dy(window_noise(eb)) .- knet_dy(Ab, Qb, cols_tr[c], 3))
@@ -1241,7 +1721,7 @@ function refit_gen(C, lr, wd, seed, hist, nupd)
                 Ab, Qb, Yb = Aall[:, :, c], Qall[:, c], Yall[:, c]
             end
             g = Zygote.gradient(p -> loss(p, Ab, Qb, E, Yb), ps)[1]
-            GEN_LFIX && (g = merge(g, (; L = nothing)))                # L frozen at L0
+            (GEN_LFIX || GEN_NOL) && (g = merge(g, (; L = nothing)))   # L frozen at L0 (NOL: at 0)
             opt, ps = Optimisers.update(opt, ps, g)
             upd += 1
         end
@@ -1264,7 +1744,7 @@ if GEN && GEN_TRAINLOG > 0
         rng = Xoshiro(seed)
         model = mkmodel_gen(C)
         net, st = Lux.setup(rng, model)
-        ps = (; net, L = copy(GEN_L0))
+        ps = (; net, L = GEN_NOL ? zeros(T, nq, nq) : copy(GEN_L0))
         rule = wd > 0 ? Optimisers.AdamW(T(lr), (T(0.9), T(0.999)), T(wd); couple = true) : Optimisers.Adam(T(lr))
         opt = Optimisers.setup(rule, ps)
         wd > 0 && Optimisers.adjust!(opt.L; lambda = zero(T))
@@ -1291,13 +1771,167 @@ if GEN && GEN_TRAINLOG > 0
                 c = idxs[((k - 1) * CST.batch + 1):(k * CST.batch)]
                 E = randn(nrng, T, nq, length(c) * GEN_M)
                 g = Zygote.gradient(p -> loss(p, Aall_[:, :, c], Qall_[:, c], E, Yall_[:, c]), ps)[1]
-                GEN_LFIX && (g = merge(g, (; L = nothing)))                # L frozen at L0
+                (GEN_LFIX || GEN_NOL) && (g = merge(g, (; L = nothing)))   # L frozen at L0 (NOL: at 0)
                 opt, ps = Optimisers.update(opt, ps, g)
                 upd += 1
                 upd % 200 == 0 && logline(ps, upd)
             end
         end
     end
+    exit()
+end
+
+
+# RIKFLOW_CNN_GEN_EVAL = <run>[,<run>...] (card es_check.md, run list item 7, the generator with and without L): scores
+# only. For every seed of every generator run (REFIT), the refitted generator's samples on 10-100 TU from
+# RIKFLOW_CNN_GEN_EVAL_M (default 64) draws, the SAME draws for every run, on the recorded history, in the run's target
+# (all runs of one call share SKIP, SKIP_CENTER and TARGET_SCALE, checked): the fair energy score and the variogram score
+# (p = 0.5), the fair CRPS per QoI, the RMSE of the sample mean, the spread over the error per QoI (1 = calibrated one
+# step ahead), and the samples' pooled correlation against the residual's; with the fit's best update and its validation
+# score against its start. Writes TO_LSTM/<RIKFLOW_CNN_GEN_EVAL_OUT>.jld2.
+# With RIKFLOW_CNN_GEN_EVAL_COMMON = <run> (Rik, 2026-11-26, the generators' offline screen: "Screen offline first"), also
+# as ESCORE: under ONE COMMON history noise path (that run's seed-1 S_deploy, i.i.d. windows, the same normals for every
+# run; the target minus the skip's response) as `noisy`, and under each generator's OWN noise, the Gaussian of its
+# average total sample covariance (as A2c, full: the noise it draws online), from the same normals, as `own`.
+const CGEVAL = envc("GEN_EVAL", "")
+if GEN && !isempty(CGEVAL)
+    GEN_HDIAG && error("GEN_EVAL scores the own noise with the full covariance: unset RIKFLOW_CNN_GEN_HIST_DIAG")
+    Mg = parse(Int, envc("GEN_EVAL_M", "64"))
+    Ng = length(HO)
+    Eg = randn(Xoshiro(20261127), T, nq, Ng * Mg)
+    commong = envc("GEN_EVAL_COMMON", "")
+    Egh = randn(Xoshiro(20261125), nq, cfg.h * Ng)                 # the history noise's normals (ESCORE's)
+    Lcg = isempty(commong) ? nothing : cov_factor(first(run_sigma(commong, 1)))
+    fmtg(v) = join((@sprintf("%.3f", x) for x in v), " ")
+    "The generator's samples on history `Z` (nin x Ng), scored against `Y`."
+    function gscore(model, p, st, Z, Y)
+        A_, Q_ = lagtensor(Z)
+        X = Array{Float64}(undef, nq, Ng, Mg)
+        for c in Iterators.partition(1:Ng, 3000)                  # each row's M draws are columns b + (m - 1) B of its chunk's
+            B = length(c)
+            Ec = reshape(reshape(Eg, nq, Ng, Mg)[:, c, :], nq, B * Mg)
+            X[:, c, :] = Float64.(gen_samples(model, p, st, A_[:, :, c], Q_[:, c], T.(Ec)))
+        end
+        mu = dropdims(mean(X; dims = 3); dims = 3)
+        rr = Y .- mu
+        err = rmsq(rr)
+        spread = sqrt.(vec(mean(var(X; dims = 3); dims = 2)))
+        return (; es = RF.energy_fair_samples(X, Y), vs = vs_samples(X, Y), crps = crps_fair_perq(X, Y), rmse = err,
+                spread_over_err = spread ./ err, corr_samples = sample_corr(X), corr_res = corrof(mom0(rr .- mean(rr; dims = 2))))
+    end
+    outg = Dict{String,Any}()
+    for run in String.(split(CGEVAL, ","))
+        F = load(joinpath(TO_folder, run, "fits.jld2"))
+        (F["K"], F["D"], get(F, "ndense", 2), F["input"], F["seq"], F["act"]) == (K, D, NDENSE, CINPUT, CSEQ, CACT) || error("GEN_EVAL: $run's architecture differs")
+        F["skip"] == SKIP && get(F, "target_scale", :own) === TARGET_SCALE || error("GEN_EVAL: $run has another skip or target scale")
+        for ((C, lr, wd, seed), r) in sort(collect(F["res"]); by = first)
+            haskey(r, :refit) || continue
+            model = mkmodel_gen(C)
+            p3, st3 = r.refit.ps, r.refit.st
+            sc = gscore(model, p3, st3, Xf[:, HO], Yf_g[:, HO])
+            extra = Dict{Symbol,Any}()
+            if Lcg !== nothing
+                # its own noise: the full Gaussian of its average total sample covariance (A2c's construction, fit rows)
+                injrows = shuffle(Xoshiro(seed + 98), 1:ntr)[1:min(512, ntr)]
+                Lown = gen_tot_factor(model, p3, st3, Atr[:, :, injrows], Qtr[:, injrows], 8, seed + 99)
+                for (lab, Lh) in ((:noisy, Lcg), (:own, Lown))
+                    dx = window_noise(eta_from(Lh, Egh))
+                    extra[lab] = gscore(model, p3, st3, Xf[:, HO] .+ P * dx, Yf_g[:, HO] .- skip_dy(dx))
+                end
+                extra[:own_sd] = sqrt.(diag(Lown * Lown'))
+            end
+            o = (; run, seed, wd, nol = get(F, "nol", false), sc..., clean = sc, extra...,
+                 score = get(F, "score", :energy), hist_noise = get(F, "hist_noise", :recorded), hist_diag = get(F, "hist_diag", false),
+                 corr_sigma = corrof(GEN_SIGMA),                   # the start's (the skip's MVG), for the coupling check
+                 L = Float64.(gen_L(p3)), best_update = r.best_update, val = r.val_loss, val0 = r.val0, stop = r.stop)
+            outg["$run|$seed"] = o
+            for lab in (:clean, :noisy, :own)
+                haskey(o, lab) || continue
+                s_ = getproperty(o, lab)
+                @printf("geneval %-44s wd %-4g seed %d %-5s | best @ %6d (%s), val %.4f vs start %.4f | ES %.4f | VS %.4f | CRPS %.4f [%s] | RMSE %.4f | spread/err %s | max |corr_s - corr_res| %.3f | L sd %s\n",
+                        run, wd, seed, lab, o.best_update, o.stop, o.val, o.val0, s_.es, s_.vs, sum(s_.crps), fmtg(s_.crps), sum(s_.rmse),
+                        fmtg(s_.spread_over_err), maximum(abs, s_.corr_samples .- s_.corr_res), fmtg(sqrt.(diag(o.L * o.L'))))
+            end
+            flush(stdout)
+        end
+    end
+    jldsave(joinpath(TO_folder, envc("GEN_EVAL_OUT", "step3/es_check/geneval") * ".jld2"); out = outg, M = Mg, N = Ng, skip = SKIP,
+            target_scale = TARGET_SCALE, common = commong)
+    exit()
+end
+
+# RIKFLOW_CNN_GEN_RESCORE = <run>[,<run>...] (card stage1_retrain.md; plan decisions D2, D6, D7): scores only, for generator
+# runs of THIS call's recipe (architecture, skip, target scale, stage 1, centring: checked). Every seed's STAGE-1 generator on
+# the validation rows (8.2-10 TU) against its stage-1 target -- nothing from 10-100 TU -- from SHARED standard normals (the
+# history's and RIKFLOW_CNN_RESCORE_M = 64 draws, the same for every run and seed), on the recorded history (`clean`) and
+# under its own noise (`own`: the FULL Gaussian of its stage-1 average total sample covariance on 512 fit rows, A2c's
+# construction, whatever its training history noise -- the noise it draws online): the fair energy score, the fair CRPS
+# (per QoI and summed), the variogram score, the RMSE of the sample mean, the spread over the error, and the coupling error,
+# the largest |corr(samples) - corr(residual)| over QoI pairs in different bands; and gate 1 (it learns: best update > 0
+# and its validation score below its start). Writes TO_LSTM/<RIKFLOW_CNN_GEN_RESCORE_OUT>.jld2.
+const CGRESCORE = envc("GEN_RESCORE", "")
+if GEN && !isempty(CGRESCORE)
+    Mr = parse(Int, envc("RESCORE_M", "64"))
+    nva = size(Yva_g, 2)
+    Ehr = randn(Xoshiro(20261127), nq, cfg.h * nva)              # the history's standard normals: shared
+    Edr = randn(Xoshiro(20261128), T, nq, nva * Mr)              # the draws' standard normals: shared
+    Zvr = Float64.(Xc[:, (ntr + 1):end])
+    band(i) = (i + 1) ÷ 2                                        # QoIs Z/E[0,6], Z/E[7,15], Z/E[16,32]
+    xband = [(i, j) for i in 1:nq for j in (i + 1):nq if band(i) != band(j)]
+    fmtr(v) = join((@sprintf("%.3f", x) for x in v), " ")
+    "The FULL lower factor of the generator's average total sample covariance on windows (A, Q), as `gen_tot_factor` without GEN_HIST_DIAG."
+    function gen_tot_full(model, p, st, A, Q, M, seed)
+        B = size(Q, 2)
+        X = Float64.(gen_samples(model, p, st, A, Q, randn(Xoshiro(seed), T, nq, B * M)))
+        R = reshape(X .- mean(X; dims = 3), nq, :)
+        return Matrix(cholesky(Symmetric(R * R' ./ (B * (M - 1)) + 1e-12 * I)).L)
+    end
+    "The generator's samples on history `Z` (mapped, nin x nva) from the shared draws, scored against `Y`."
+    function grscore(model, p, st, Z, Y)
+        A_, Q_ = lagtensor(Z)
+        X = Float64.(gen_samples(model, p, st, A_, Q_, Edr))
+        mu = dropdims(mean(X; dims = 3); dims = 3)
+        rr = Y .- mu
+        err = rmsq(rr)
+        cs, cr = sample_corr(X), corrof(mom0(rr .- mean(rr; dims = 2)))
+        cq = crps_fair_perq(X, Y)
+        return (; es = RF.energy_fair_samples(X, Y), vs = vs_samples(X, Y), crps_q = cq, crps = sum(cq), rmse_q = err,
+                rmse = sum(err), spread_over_err = sqrt.(vec(mean(var(X; dims = 3); dims = 2))) ./ err,
+                coupling = maximum(abs(cs[i, j] - cr[i, j]) for (i, j) in xband))
+    end
+    outgr = Dict{String,Any}()
+    for run in String.(split(CGRESCORE, ","))
+        F = load(joinpath(TO_folder, run, "fits.jld2"))
+        (F["K"], F["D"], get(F, "ndense", 2), F["input"], F["seq"], F["act"]) == (K, D, NDENSE, CINPUT, CSEQ, CACT) ||
+            error("GEN_RESCORE: $run's architecture differs")
+        F["skip"] == SKIP && get(F, "target_scale", :own) === TARGET_SCALE && get(F, "stage1", :skip) === Symbol(GEN_S1MODE) &&
+            get(F, "centre", false) == GEN_CENTRE || error("GEN_RESCORE: $run has another skip, target scale, stage 1 or centring")
+        # the training settings this call's recipe names (a tree refitted with them must not rescore the old fits)
+        get(F, "tot_refresh", :val) === GEN_TOT_REFRESH && get(F, "val_paired", false) == VAL_PAIRED ||
+            error("GEN_RESCORE: $run was fitted with tot_refresh $(get(F, "tot_refresh", :val)), val_paired " *
+                  "$(get(F, "val_paired", false)); the recipe asks $GEN_TOT_REFRESH, $VAL_PAIRED")
+        for ((C, lr, wd, seed), r) in sort(collect(F["res"]); by = first)
+            model = mkmodel_gen(C)
+            clean = grscore(model, r.ps, r.st, Zvr, Yva_g)
+            injrows = shuffle(Xoshiro(seed + 98), 1:ntr)[1:min(512, ntr)]
+            Lown = gen_tot_full(model, r.ps, r.st, Atr[:, :, injrows], Qtr[:, injrows], 8, seed + 99)
+            dx = window_noise(eta_from(Lown, Ehr))
+            own = grscore(model, r.ps, r.st, Zvr .+ P * dx, Yva_g .- s1_dy(dx))
+            gate1 = r.best_update > 0 && r.val_loss < r.val0
+            outgr["$run|$seed"] = (; run, seed, wd, nol = get(F, "nol", false), hist_noise = get(F, "hist_noise", :recorded),
+                                   hist_diag = get(F, "hist_diag", false), clean, own, own_sd = sqrt.(diag(Lown * Lown')),
+                                   gate1, best_update = r.best_update, val = r.val_loss, val0 = r.val0)
+            for (lab, s_) in ((:clean, clean), (:own, own))
+                @printf("genrescore %-36s wd %-4g seed %d %-5s | ES %.4f | CRPS %.4f [%s] | VS %.4f | RMSE %.4f | spread/err %s | coupling %.3f\n",
+                        run, wd, seed, lab, s_.es, s_.crps, fmtr(s_.crps_q), s_.vs, s_.rmse, fmtr(s_.spread_over_err), s_.coupling)
+            end
+            @printf("        gate 1 %s (best @ %d, val %.4f vs start %.4f)\n", gate1 ? "PASS" : "FAIL", r.best_update, r.val_loss, r.val0)
+            flush(stdout)
+        end
+    end
+    gout = joinpath(TO_folder, envc("GEN_RESCORE_OUT", "step3/stage1/rescore/genrescore") * ".jld2")
+    mkpath(dirname(gout))
+    jldsave(gout; out = outgr, M = Mr, nva, skip = SKIP, target_scale = TARGET_SCALE)
     exit()
 end
 
@@ -1374,16 +2008,17 @@ if GEN
     end
     out_dir = joinpath(TO_folder, COUT)
     mkpath(out_dir)
-    jldsave(joinpath(out_dir, "fits.jld2"); res = resg, ls_crps = LS_CRPS, settings = CST, K, D, feat = FEAT, cfg,
+    jldsave(joinpath(out_dir, "fits.jld2"); res = resg, ls_crps = LS_CRPS, settings = CST, K, D, ndense = NDENSE, feat = FEAT, cfg,
             loss = CLOSS, input = CINPUT, seq = CSEQ, act = CACT, innoise = CINN, innoise_sigma = CINN_SRC,
             skip = SKIP, Sigma = GEN_SIGMA, L0 = Float64.(GEN_L0), M = GEN_M, Mval = GEN_MVAL, score = GEN_SCORE,
             stage1 = Symbol(GEN_S1MODE), Sigma_stage1 = GEN_SIGMA_S, outinit = GEN_OUTRAND ? :random : :zero, hist_noise = GEN_HIST, netskip = GEN_NETSKIP,
-            lfix = GEN_LFIX, centre = GEN_CENTRE, sdcap = GEN_SDCAP, sdcap_w = GEN_SDCAP_W)
+            lfix = GEN_LFIX, centre = GEN_CENTRE, sdcap = GEN_SDCAP, sdcap_w = GEN_SDCAP_W, target_scale = TARGET_SCALE,
+            nol = GEN_NOL, hist_diag = GEN_HDIAG, tot_refresh = GEN_TOT_REFRESH, val_paired = VAL_PAIRED)
     if CREFIT
         jldsave(joinpath(out_dir, "pred.jld2"); cols, gen = gstat, seeds = CSEEDS, wd = only(CWDS), n_channels = only(CHS),
-                loss = CLOSS, h = cfg.h, K, D, feat = FEAT, input = CINPUT, seq = CSEQ, act = CACT, scaling,
+                loss = CLOSS, h = cfg.h, K, D, ndense = NDENSE, feat = FEAT, input = CINPUT, seq = CSEQ, act = CACT, scaling,
                 skip = SKIP, Sigma = GEN_SIGMA, Mrec = GEN_MREC, innoise = CINN, stage1 = Symbol(GEN_S1MODE), hist_noise = GEN_HIST,
-                centre = GEN_CENTRE, lfix = GEN_LFIX, sdcap = GEN_SDCAP,
+                hist_diag = GEN_HDIAG, centre = GEN_CENTRE, lfix = GEN_LFIX, sdcap = GEN_SDCAP,
                 # the target on every step of `cols`: the skip LinReg's residual, centred at its MVG mean, / so
                 ytarget = Yf_g, netskip = GEN_NETSKIP)
     end
@@ -1444,8 +2079,9 @@ for C in CHS, lr in LRS, wd in CWDS, seed in CSEEDS
     end
     if CREFIT
         t1 = time()
+        Sinj3 = refit_inj_sigma(seed, r.noisy === nothing ? nothing : r.noisy.Sinj)
         ps3, st3, model3 = refit_cnn(C, lr, wd, seed, r.hist, CREFIT_UPD === :last ? r.updates : r.best_update;
-                                     Linj = r.noisy === nothing ? nothing : cov_factor(r.noisy.Sinj))
+                                     Linj = Sinj3 === nothing ? nothing : cov_factor(Sinj3))
         y1, y3 = predfull(model3, r.ps, r.st), predfull(model3, ps3, st3)
         pred1[seed], pred3[seed] = rawq(y1), rawq(y3)
         # the refitted network on its own training window, and on 10-100 TU against LinReg1
@@ -1473,42 +2109,55 @@ for C in CHS, lr in LRS, wd in CWDS, seed in CSEEDS
             # the Σ this network deploys: its residual on all 1-10 TU rows under the injected noise, about zero
             # (4 draws); S_deploy / Σ_inj -> 1 is the outer loop's fixed point. INNOISE = head: the refitted
             # head's Σ is deployed and injected; the residual under it (S_noisy) is the check
-            L = CINN === :head ? head_factor(ps3.head) : cov_factor(r.noisy.Sinj)
+            L = CINN === :head ? head_L(ps3.head) : cov_factor(Sinj3)
+            Li = INN_DIAG ? diag_factor(L) : L                # the injected factor (INNOISE_DIAG: the head's sds only)
             Sd = sum(1:4) do rep
-                en = eta_from(L, randn(Xoshiro(seed + 500 + rep), nq, cfg.h * ncol))
+                en = eta_from(Li, randn(Xoshiro(seed + 500 + rep), nq, cfg.h * ncol))
                 An, Qn = noisy_tensor(Xc, en)
                 mom0(Float64.(dat.Yc) .- Float64.(first(model3(modelin(An, Qn), ps3.net, st3))) .- skip_dy(window_noise(en))) ./ 4
             end
             if CINN === :head
-                Sdep[seed], Sinjd[seed], Snoisy[seed] = L * L', L * L', Sd
+                Sdep[seed], Sinjd[seed], Snoisy[seed] = L * L', Li * Li', Sd
                 @printf("     refit: head sd / LS residual sd %s | residual under its noise, sd / head sd %s (1 = self-consistent)\n",
                         join((@sprintf("%.3f", x) for x in sqrt.(diag(L * L') ./ diag(mom0(Rls)))), " "),
                         join((@sprintf("%.3f", x) for x in sqrt.(diag(Sd) ./ diag(L * L'))), " "))
             else
-                Sdep[seed], Sinjd[seed] = Sd, r.noisy.Sinj
+                Sdep[seed], Sinjd[seed] = Sd, Sinj3
                 @printf("     refit: S_deploy sd / injected sd %s (1 = the outer loop's fixed point)\n",
-                        join((@sprintf("%.3f", x) for x in sqrt.(diag(Sd) ./ diag(r.noisy.Sinj))), " "))
+                        join((@sprintf("%.3f", x) for x in sqrt.(diag(Sd) ./ diag(Sinj3))), " "))
             end
+        elseif CLOSS in (:nll, :crps, :es, :es_diag)
+            # a head trained on the recorded history (INNOISE = none; the 2c check without history noise): it deploys
+            # its refitted head's Σ (ESCORE reads it)
+            L = head_L(ps3.head)
+            Sdep[seed] = L * L'
+        elseif CLOSS in (:mse, :rmse)
+            # a mean-only network on the recorded history deploys the MVG of its refitted network's residual on all
+            # 1-10 TU rows, about zero (as `run_sigma` and the export's `mvg`); ESCORE reads it
+            Sdep[seed] = mom0(Yf[:, rows10] .- y3[:, rows10])
         end
     end
     flush(stdout)
 end
 out_dir = joinpath(TO_folder, COUT)
 mkpath(out_dir)
-jldsave(joinpath(out_dir, "fits.jld2"); res, ls_val, ls_sse, ls_ho, ls_crps = LS_CRPS, settings = CST, K, D, feat = FEAT, cfg,
+jldsave(joinpath(out_dir, "fits.jld2"); res, ls_val, ls_sse, ls_ho, ls_crps = LS_CRPS, settings = CST, K, D, ndense = NDENSE, feat = FEAT, cfg,
         loss = CLOSS, input = CINPUT, seq = CSEQ, act = CACT, innoise = CINN, innoise_sigma = CINN_SRC, arch = CARCH,
-        block_k = CBK, block_lambda = CBL, dagger = dagger_meta())
+        block_k = CBK, block_lambda = CBL, dagger = dagger_meta(), stage1 = CSTAGE1, target_scale = TARGET_SCALE,
+        es_m = ES_M, es_mval = ES_MVAL, skip = SKIP, innoise_diag = INN_DIAG, innoise_s1 = CINN_S1, val_paired = VAL_PAIRED)
 if CREFIT
     # least squares on the same regressor and all of 1-10 TU (at h = 5: LinReg1), in the same raw units
     Cls10 = Float64.(dat.Xc)' \ Float64.(dat.Yc)'
     jldsave(joinpath(out_dir, "pred.jld2"); cols, pred1, pred3, predls = rawq(Cls10' * Xr64), seeds = CSEEDS,
-            wd = only(CWDS), n_channels = only(CHS), loss = CLOSS, head = CHEAD, h = cfg.h, K, D, feat = FEAT,
+            wd = only(CWDS), n_channels = only(CHS), loss = CLOSS, head = CHEAD, h = cfg.h, K, D, ndense = NDENSE, feat = FEAT,
             input = CINPUT, seq = CSEQ, act = CACT, scaling, arch = CARCH, block_k = CBK, block_lambda = CBL,
-            dagger = dagger_meta(),
+            dagger = dagger_meta(), stage1 = CSTAGE1, target_scale = TARGET_SCALE, skip = SKIP,
             # INNOISE: the Σ each seed's network deploys (standardised target units; `run_sigma` and the export
             # read it) and the Σ it was trained with; INNOISE = head: both the refitted head's, and S_noisy the residual
             # under it
-            innoise = CINN, innoise_sigma = CINN_SRC, (CINN === :none ? (;) : (; S_deploy = Sdep, Sigma_inj = Sinjd))...,
+            innoise = CINN, innoise_sigma = CINN_SRC, innoise_diag = INN_DIAG, innoise_s1 = CINN_S1,
+            (isempty(Sdep) ? (;) : (; S_deploy = Sdep))...,
+            (CINN === :none ? (;) : (; Sigma_inj = Sinjd))...,
             (CINN === :head ? (; S_noisy = Snoisy) : (;))...)
 end
 @info "written" out_dir

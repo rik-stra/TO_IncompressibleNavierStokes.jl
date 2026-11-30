@@ -266,6 +266,43 @@ end
 end
 
 # ---------------------------------------------------------------------------------------------------------------
+# V104 (2026-11-27, card arch_search.md): the architecture search chose THREE hidden dense layers for every network;
+# `cnn_weights` reads `spec.n_layers` hidden layers (`layer_2` ... `layer_<L + 1>`, the output `layer_<L + 2>`).
+# ---------------------------------------------------------------------------------------------------------------
+@testitem "V104 a CNN with three hidden dense layers: cnn_window! is the layer-by-layer forward pass" default_imports = false setup = [CnnFix] begin
+    using Test
+    using Random
+    using LinearAlgebra
+    using .CnnFix
+    using .CnnFix: NQ, C, K, D, NIN, LSTMState, cnn_window!, cnn_weights, cnn_features, check_shapes, n_cell_input
+    sp3 = CnnFix.spec(n_layers = 3)
+    @test sp3.n_layers == 3
+    @test_throws ErrorException CnnFix.spec(n_layers = 1)
+    rng = Xoshiro(7)
+    lay(o, i) = (; weight = randn(rng, o, i) ./ 3, bias = randn(rng, o) ./ 3)
+    conv = (; layer_1 = (; weight = randn(rng, K, 3NQ, C) ./ 3, bias = randn(rng, C) ./ 3),
+            layer_2 = (; weight = randn(rng, K, C, C) ./ 3, bias = randn(rng, C) ./ 3), layer_3 = (;))
+    net = (; layer_1 = (; layer_1 = conv, layer_2 = (;)), layer_2 = lay(D, n_cell_input(sp3)), layer_3 = lay(D, D),
+           layer_4 = lay(D, D), layer_5 = lay(NQ, D))
+    LR = Matrix(cholesky([1 0.5 0.2; 0.5 1 0.3; 0.2 0.3 1.0]).L)
+    w = cnn_weights(net, sp3; seq_index = CnnFix.seq_index(), q_index = 1:NQ, bd = fill(-1.0, NQ), LR, T = Float64)
+    @test check_shapes(w, sp3)
+    @test size(w.Wh) == (D, 2D) && length(w.b) == 3D
+    for s in 1:4
+        x = randn(Xoshiro(s), NIN, 1)
+        st = LSTMState(sp3, Float64)
+        cnn_window!(st, w, sp3, x)
+        h = tanh.(net.layer_2.weight * cnn_features(w, sp3, view(x, :, 1)) .+ net.layer_2.bias)
+        h = tanh.(net.layer_3.weight * h .+ net.layer_3.bias)
+        h = tanh.(net.layer_4.weight * h .+ net.layer_4.bias)
+        @test st.y ≈ net.layer_5.weight * h .+ net.layer_5.bias rtol = 1e-12
+    end
+    # the two-layer spec does not read a three-layer net as one (its output would be layer_4, a hidden layer)
+    @test_throws Exception cnn_weights(net, CnnFix.spec(); seq_index = CnnFix.seq_index(), q_index = 1:NQ,
+                                       bd = fill(-1.0, NQ), LR, T = Float64)
+end
+
+# ---------------------------------------------------------------------------------------------------------------
 # V103 (2026-11-13, card step4.md "Mechanism test 2"): a step-4 closure with its NETWORK output gated by each QoI's
 # own level (`cnn_level_gate`, `level_gate_weights`, `cnn_window!(...; gate)`); the skip is never gated.
 # ---------------------------------------------------------------------------------------------------------------

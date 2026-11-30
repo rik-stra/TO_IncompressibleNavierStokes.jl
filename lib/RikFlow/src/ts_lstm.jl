@@ -184,7 +184,7 @@ Base.@kwdef struct LSTMSpec
             emission !== :none || error("LSTMSpec: arch = :cnn is a deterministic mean -- it needs an " *
                                         "emission head for its noise")
             n_in > 0 || error("LSTMSpec: arch = :cnn reads the mapped input (scaling.input_map): n_in > 0")
-            n_layers == 2 || error("LSTMSpec: arch = :cnn has two dense layers after the convolutions")
+            n_layers >= 2 || error("LSTMSpec: arch = :cnn has at least two dense layers after the convolutions")
             n_conv > 0 && kernel >= 1 || error("LSTMSpec: arch = :cnn needs n_conv > 0 and kernel >= 1")
             hist.h - 2(kernel - 1) >= 1 ||
                 error("LSTMSpec: kernel $kernel leaves no position after two convolutions of $(hist.h) steps")
@@ -219,8 +219,8 @@ Base.@kwdef struct LSTMSpec
         (posterior === :x || arch !== :lstm) ||
             error("LSTMSpec: posterior = :xy needs a latent path; arch = :lstm has none")
         n_layers >= 2 || error("LSTMSpec: n_layers must be >= 2; got $n_layers")
-        (n_layers == 2 || arch === :dense) ||
-            error("LSTMSpec: n_layers is the depth of the dense MLP; arch $(arch) has none")
+        (n_layers == 2 || arch in (:dense, :cnn)) ||
+            error("LSTMSpec: n_layers is the depth of the dense layers; arch $(arch) has none")
         n_in >= 0 || error("LSTMSpec: n_in must be >= 0 (0 = the regressor's width); got $n_in")
         (n_in == 0 || arch in (:dense, :cnn)) ||
             error("LSTMSpec: n_in (a widened input) is implemented for arch = :dense and :cnn only")
@@ -948,7 +948,7 @@ end
     cnn_window!(st, w, spec, xwin)
 
 `arch = :cnn`, deployed: the output for the last (only) column of the window `xwin` (`n_input x 1`),
-written to `st.y` and `st.logd` as `dense_window!` writes them: `cnn_features`, then the two hidden
+written to `st.y` and `st.logd` as `dense_window!` writes them: `cnn_features`, then the `spec.n_layers` hidden
 layers (`dense_hidden`, shared with `:dense` and the training side) and `V1 h + cdec`; with `spec.skip`
 plus the frozen linear map `Ws x` of the same column (step 4), as `dense_window!` adds its skip.
 
@@ -992,9 +992,10 @@ end
     cnn_weights(net, spec; seq_index, q_index, bd, LR, T = Float32)
 
 `LSTMWeights` of a CNN trained by `cnn_mean_fit.jl` (SEQ = lags): `net` is the Lux parameter tree of its
-`Chain(Parallel(vcat, Chain(Conv, Conv, FlattenLayer()), NoOpLayer()), Dense, Dense, Dense)` as plain
-arrays (`layer_1.layer_1.layer_{1,2}` the convolutions, `layer_{2,3}` the hidden dense layers,
-`layer_4` the output); `bd` (log sd) and `LR` (lower Cholesky factor of the correlation) the constant
+`Chain(Parallel(vcat, Chain(Conv, Conv, FlattenLayer()), NoOpLayer()), Dense, ..., Dense)` as plain arrays
+(`layer_1.layer_1.layer_{1,2}` the convolutions, `layer_2` ... `layer_<L + 1>` the `L = spec.n_layers` hidden dense
+layers, `layer_<L + 2>` the output; L = 2 until 2026-11-27, 3 since the architecture search, card
+`analysis/cards/arch_search.md`); `bd` (log sd) and `LR` (lower Cholesky factor of the correlation) the constant
 emission head; `Ws` the frozen linear skip (`spec.skip` only, step 4; [`linreg_skip_map`](@ref)). Plain
 arrays in, plain arrays out: no Lux here.
 """
@@ -1005,11 +1006,15 @@ function cnn_weights(net, spec::LSTMSpec; seq_index::AbstractMatrix{<:Integer},
     spec.skip == (Ws !== nothing) || error("cnn_weights: spec.skip is $(spec.skip) but Ws is " *
                                            (Ws === nothing ? "nothing" : "given"))
     c1, c2 = net.layer_1.layer_1.layer_1, net.layer_1.layer_1.layer_2
-    d1, d2, o = net.layer_2, net.layer_3, net.layer_4
+    L = spec.n_layers
+    d = [getproperty(net, Symbol("layer_", k)) for k in 2:(L + 1)]   # the hidden dense layers, first to last
+    o = getproperty(net, Symbol("layer_", L + 2))                     # the output layer
     H, nq = spec.n_hidden, n_output(spec)
     Cv = (; W1 = Array{T,3}(c1.weight), b1 = Vector{T}(vec(c1.bias)), W2 = Array{T,3}(c2.weight),
           b2 = Vector{T}(vec(c2.bias)), seq_index = Matrix{Int}(seq_index), q_index = Vector{Int}(q_index))
-    w = LSTMWeights{T}(Matrix{T}(d1.weight), Matrix{T}(d2.weight), Vector{T}(vcat(vec(d1.bias), vec(d2.bias))),
+    # `dense_hidden`'s layout: Wh = [W_2 ... W_L] side by side, b = [b_1; ...; b_L]
+    w = LSTMWeights{T}(Matrix{T}(d[1].weight), reduce(hcat, [Matrix{T}(dk.weight) for dk in d[2:end]]),
+                       Vector{T}(reduce(vcat, [vec(dk.bias) for dk in d])),
                        nothing, nothing, zeros(T, 0, 0), zeros(T, 0, 0), Matrix{T}(o.weight), nothing,
                        Vector{T}(vec(o.bias)), zeros(T, nq, H), Vector{T}(bd), Matrix{T}(LR),
                        Ws === nothing ? nothing : Matrix{T}(Ws), nothing, Cv)

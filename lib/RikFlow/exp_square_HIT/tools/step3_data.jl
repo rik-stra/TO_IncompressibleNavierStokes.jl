@@ -65,6 +65,13 @@ skipq(c) = SKIPQ === nothing ? zeros(nq, length(c)) :
             SKIPQ.pred[:, c .- SKIPQ.first .+ 1])
 
 dat0 = m4_training_data(rec, cfg, hist; target = :dQ)
+# RIKFLOW_MLP_TARGET_SCALE = own (default: with SKIP, the residual target divided by its OWN sd, as every stored fit) |
+# dq (run list item 6, Rik 2026-11-25: "use the dQ scaling"; card analysis/cards/es_check.md): with SKIP, each QoI of the
+# residual target is divided by the sd of dQ itself on the same columns, the scale the networks without a skip already
+# have, so that every network weighs the QoIs alike. The centre stays the residual's (or the MVG's, SKIP_CENTER = mvg).
+# Without SKIP the two are the same.
+const TARGET_SCALE = Symbol(envs("TARGET_SCALE", "own"))
+TARGET_SCALE in (:own, :dq) || error("RIKFLOW_MLP_TARGET_SCALE must be own or dq; got $TARGET_SCALE")
 # 🔴 THE TARGET is dQ^n = q^n - q^{n*} computed from the record's levels (paper notation: column n + 1
 # of `q` minus column n of `q_star`), NOT the recorded correction `rec.dQ` the M4 loader returns (Rik,
 # 2026-10-22, "dQ_n = q_n - q*_n"; the history inputs use the same difference). The two differ by up to
@@ -74,6 +81,12 @@ dat0 = m4_training_data(rec, cfg, hist; target = :dQ)
 let cols = (cfg.train_range[1] - 1) .+ dat0.steps
     D = rec.q[:, cols .+ 1] .- rec.q_star[:, cols] .- skipq(cols)     # SKIP: what the LinReg misses
     Dn, out_scaling = RikFlow._normalise(D; normalization = cfg.normalization)
+    if TARGET_SCALE === :dq && SKIPQ !== nothing                       # the sd of dQ itself, same columns and rule
+        _, s_dq = RikFlow._normalise(rec.q[:, cols .+ 1] .- rec.q_star[:, cols]; normalization = cfg.normalization)
+        @info "TARGET_SCALE = dq: the residual target divided by sd(dQ)" SKIP own_sd_over_dq_sd = vec(out_scaling.sigma) ./ vec(s_dq.sigma)
+        out_scaling = (; mu = out_scaling.mu, sigma = s_dq.sigma)
+        Dn = (D .- out_scaling.mu) ./ out_scaling.sigma
+    end
     # RIKFLOW_MLP_SKIP_CENTER = data (default: the mean on 1-10 TU, as above) | mvg (step 5, 2026-11-06): with
     # SKIP, centre the target at the skip LinReg's MVG mean instead (raw: its out-scaling sd times the MVG mean),
     # the sd unchanged, so that a network whose output starts at zero, with the LinReg's Σ as its noise, starts
@@ -94,12 +107,23 @@ ncol = size(dat.Xc, 2)
 # scaling (`window_noise`) to the raw change of its predicted correction (q^{n*} is never perturbed);
 # `skip_dy(dx)` is that change in the standardised target, to subtract from the target wherever the input is noisy.
 # Checked below against the skip's own predictions on pairs of record steps.
+"""
+A LinReg's map `c` (N_Q x its regressor, history `hl`, bias last) on the regressor of a network with the longer
+history `h` (architecture search, run list item 5): the shorter regressor is the longer one's leading block (q^{n*},
+then lag pairs from the newest) plus the bias, so the map is padded with zeros on the older lags.
+"""
+function padlags(c::AbstractMatrix, hl::Integer, h::Integer)
+    hl <= h || error("padlags: the LinReg's history $hl is longer than the network's $h")
+    size(c, 2) == (2hl + 1) * nq + 1 || error("padlags: c is $(size(c)), expected $(nq) x $((2hl + 1) * nq + 1)")
+    hl == h && return c
+    return hcat(c[:, 1:((2hl + 1) * nq)], zeros(eltype(c), size(c, 1), 2(h - hl) * nq), c[:, end:end])
+end
 const SKIPK = SKIPQ === nothing ? nothing : let
-    SKIPQ.hl == cfg.h || error("SKIP $SKIP: history $(SKIPQ.hl), the network's $(cfg.h)")
-    size(SKIPQ.C, 1) == nreg || error("SKIP $SKIP: regressor width $(size(SKIPQ.C, 1)), expected $nreg")
+    C = padlags(permutedims(SKIPQ.C), SKIPQ.hl, cfg.h)          # nq x nreg
+    size(C, 2) == nreg || error("SKIP $SKIP: regressor width $(size(C, 2)), expected $nreg")
     sgd = vec(dat.scaling.in_scaling.sigma)
     fsd, fss = vcat(repeat(sgd, 2cfg.h + 1), 1.0), vcat(repeat(SKIPQ.sg, 2cfg.h + 1), 1.0)
-    Diagonal(SKIPQ.sg) * permutedims(SKIPQ.C) * Diagonal(fsd ./ fss)
+    Diagonal(SKIPQ.sg) * C * Diagonal(fsd ./ fss)
 end
 ntr = floor(Int, (1 - cfg.val_frac) * ncol)                 # the library's split (val_frac = 0.2)
 tu(k) = (cfg.train_range[1] - 1 + dat.steps[k]) * DT
