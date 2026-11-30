@@ -35,6 +35,15 @@ const DQ_EXTRA = STEP == "s11" ? SLAB * "=TO_LRS/" * S11 * ",LinReg7 + AR(1)=TO_
                  SLAB * "=TO_LRS/" * S11
 const R1_SETS = (("LinReg1", "TO_LRS/LinReg1", COL["LinReg1"]), ("LinReg7", "TO_LRS/LinReg7", COL["LinReg7"]),
                  (SLAB, "TO_LRS/" * S11, to_color("#009E73")))
+# The paper's names (story.md S9; legends re-plotted 2026-11-18) for the legends and column titles of
+# results_s1_fans and results_s1_traj; LinReg^E keeps its name, with its λ. The internal labels stay the keys
+# (directories, colours, the printed lines). Step 4's names are S4_NAME (below).
+const RDISP = Dict{String,Any}("LinReg1" => DISP["LinReg1"], "LinReg7" => DISP["LinReg7"],
+                               "LinReg7 + AR(1)" => "regularized baseline + AR(1)",
+                               "LinReg7 + AR(2)" => "regularized baseline + AR(2)",
+                               "LinReg^E" => L"\mathrm{LinReg}^E,\ \lambda = 1",
+                               "LinReg^E + AR(2)" => L"\mathrm{LinReg}^E + \mathrm{AR(2)},\ \lambda = 1")
+rdisp(k) = get(RDISP, k, k)
 
 fig_r1_fans(; tics = (10.25, 15.0, 20.0, 24.75)) =
     fans_figure(("LinReg1", "LinReg7", S11), ("LinReg1", "LinReg7", SLAB), [s[3] for s in R1_SETS],
@@ -216,8 +225,9 @@ s1style(k) = endswith(k, "AR(1)") ? :dot : endswith(k, "AR(2)") ? :dash : :solid
 
 function fig_s1_fans()
     cl = ("LinReg7", "LinReg7 + AR(1)", "LinReg^E", "LinReg^E + AR(2)")
-    fans_figure(("LinReg7", "LinReg7_ar1ls", "Splice1_E0x7", "Splice1_E0x7_ar2n"), map(s1disp, cl),
-                map(s1col, cl), "results_s1_fans.pdf")
+    # each "+" column adds to the column on its left (as the step-2 fans)
+    fans_figure(("LinReg7", "LinReg7_ar1ls", "Splice1_E0x7", "Splice1_E0x7_ar2n"),
+                (rdisp("LinReg7"), "+ AR(1)", rdisp("LinReg^E"), "+ AR(2)"), map(s1col, cl), "results_s1_fans.pdf")
 end
 
 """
@@ -269,8 +279,8 @@ end
 
 function fig_s1_traj()
     fig_r1_traj("LinReg^E + AR(2)"; others = ("LinReg1", "LinReg7", "LinReg7 + AR(2)"),
-                file = "results_s1_traj.pdf", table = S1_SETS, disp = s1disp,
-                runs_label = L"\mathrm{LinReg}^E + \mathrm{AR(2)}\ \mathrm{(5\ runs)}")
+                file = "results_s1_traj.pdf", table = S1_SETS, disp = rdisp,
+                runs_label = L"\mathrm{LinReg}^E + \mathrm{AR(2)},\ \lambda = 1\ \mathrm{(5\ runs)}", nbanks = 2)
     # Fig. res-s11-longrun (Sec. 7.1.2) in the colours of the other three
     fig_r1_traj("LinReg7 + AR(2)"; others = ("LinReg1", "LinReg7"), file = "results_s1_traj_l7ar2.pdf",
                 table = S1_SETS)
@@ -331,8 +341,9 @@ s3col(k) = only(c for (l, _, c) in S3_SETS if l == k)
 s3d6(k) = basename(only(d for (l, d, _) in S3_SETS if l == k))     # the hindcast is D6_<basename>
 
 function fig_s3a_fans(; cl = ("LinReg1", "CNN (RMSE) + MVG", "CNN (CRPS) + MVG", "CNN (CRPS) + learned head"))
-    fans_figure(map(s3d6, cl), replace.(cl, "CNN (CRPS) + learned head" => "+ learned head"), map(s3col, cl),
-                "results_s3a_fans.pdf")
+    # column titles: the full names (with "(λ = 0)", "CNN (CRPS), independent draws") overrun the columns
+    fans_figure(map(s3d6, cl), ("unregularized baseline", "CNN (RMSE) + MVG", "CNN (CRPS) + MVG", "+ independent draws"),
+                map(s3col, cl), "results_s3a_fans.pdf")
 end
 
 fig_s3a_traj() = fig_r1_traj("CNN (RMSE) + MVG"; others = ("LinReg1", "CNN (CRPS) + MVG", "CNN (CRPS) + learned head"),
@@ -480,11 +491,15 @@ const S4_TRAJ_COLS = ("LinReg1_nt_CNN_crps_nt_head", "LinReg7_CNN_crps_nt_headco
 lam(v) = rich(rich("λ"; font = :italic), " = $v")
 const S4_TRAJ_GROUP = ((lam(0), ("LinReg1", "LinReg1_nt", "LinReg1_nt_CNN_crps_nt_head")),
                        (lam(1), ("LinReg7", "LinReg7_CNN_crps_nt_headcorr")))
-const S4_TRAJ_NAME = Dict("LinReg1" => "LinReg", "LinReg1_nt" => "trained with its noise",
-                          "LinReg1_nt_CNN_crps_nt_head" => "+ CNN, learned head", "LinReg7" => "LinReg",
-                          "LinReg7_CNN_crps_nt_headcorr" => "+ CNN, learned head, refitted correlation")
-const S4_TRAJ_TITLE = Dict("LinReg1_nt_CNN_crps_nt_head" => (rich(lam(0), ", trained with its noise,"), "+ CNN, learned head"),
-                           "LinReg7_CNN_crps_nt_headcorr" => (rich(lam(1), ","), "+ CNN, learned head, refitted correlation"))
+# the names of Fig. res-s4-spread (S4_NAME); in the legend the group title carries the λ
+const S4_TRAJ_NAME = Dict("LinReg1" => "unregularized baseline", "LinReg1_nt" => "noise-trained mean model",
+                          "LinReg1_nt_CNN_crps_nt_head" => S4_NAME["LinReg1_nt_CNN_crps_nt_head"],
+                          "LinReg7" => "regularized baseline",
+                          "LinReg7_CNN_crps_nt_headcorr" => S4_NAME["LinReg7_CNN_crps_nt_headcorr"])
+const S4_TRAJ_TITLE = Dict("LinReg1_nt_CNN_crps_nt_head" => (rich("noise-trained mean model, ", lam(0)),
+                                                             S4_NAME["LinReg1_nt_CNN_crps_nt_head"]),
+                           "LinReg7_CNN_crps_nt_headcorr" => (rich("regularized baseline, ", lam(1)),
+                                                              S4_NAME["LinReg7_CNN_crps_nt_headcorr"]))
 
 "Mean and sd of the pooled runs `rs` over the reference's, QoI `i`."
 pooled_ratios(rs, ref, i) = (x = reduce(vcat, (r[i, :] for r in rs));
@@ -543,8 +558,9 @@ function fig_s4_traj(; stride = 20, nbin = 60, drop = ())
         if r == length(groups)
             push!(el, [LineElement(color = C_REF, linewidth = 2.0)]); push!(lab, ["reference"]); push!(tit, " ")
         end
+        # patches 16 pt (were 20): the first row's names would otherwise run past the right edge
         Legend(gl[r, 1], el, lab, tit; orientation = :horizontal, titleposition = :left, labelsize = 8, titlesize = 8,
-               titlefont = :regular, patchsize = (20, 6), groupgap = 10, tellwidth = false, halign = :left)
+               titlefont = :regular, patchsize = (16, 6), groupgap = 10, tellwidth = false, halign = :left)
     end
     rowgap!(gl, 1)
     # column titles, two lines as two Labels in a row above (a line break in rich text leaves a blank line

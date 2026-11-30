@@ -46,7 +46,12 @@ pos(i) = (2 - isodd(i), cld(i, 2))
 const COL = Dict("LinReg1" => to_color("#0072B2"), "LinReg7" => to_color("#D55E00"),
                  "DDN" => to_color("#009E73"))
 const C_REF = to_color("#1a1a1a")
+const C_ML = to_color("#6A3D9A")   # Fig. colour-resacf: the AR(2) fitted by one-step likelihood (2026-11-19)
 const CLOSURES = ("LinReg1", "LinReg7", "DDN")
+# The paper's names (story.md S9, "Words + λ"; legends re-plotted 2026-11-18) wherever a legend or panel label
+# shows a closure; the internal names stay the keys (directories, colours, the printed lines).
+const DISP = Dict("LinReg1" => "unregularized baseline (λ = 0)", "LinReg7" => "regularized baseline (λ = 1)",
+                  "DDN" => "DDN")
 
 set_theme!(merge(Theme(fontsize = 8, linewidth = 1.0,
                        Axis = (; xgridvisible = false, ygridvisible = false, spinewidth = 0.6,
@@ -161,7 +166,8 @@ function fig_fans(H; nfans = 4)
                     linewidth = 0.5)
         end
         lines!(ax, (cr .- 1) .* dt, q_ref[qi, cr]; color = C_REF, linewidth = 0.9)
-        text!(ax, 0.005, 0.97; text = c, space = :relative, align = (:left, :top),
+        # bottom right, where no member reaches (the paper's names cross the fans at the top left)
+        text!(ax, 0.995, 0.03; text = DISP[c], space = :relative, align = (:right, :bottom),
               color = COL[c], font = :bold)
         xlims!(ax, t0, t1)
     end
@@ -231,7 +237,7 @@ function fig_spread(H)
         cc == 1 ? (ax.ylabel = "spread-skill ratio") : (ax.yticklabelsvisible = false)
     end
     Legend(fig[3, 1:3], [[LineElement(color = COL[c]), MarkerElement(color = COL[c], marker = :circle, markersize = 3.5)]
-                         for c in CLOSURES], collect(CLOSURES); orientation = :horizontal, tellheight = true)
+                         for c in CLOSURES], [DISP[c] for c in CLOSURES]; orientation = :horizontal, tellheight = true)
     rowgap!(fig.layout, 3); colgap!(fig.layout, 4)
     savefig("baseline_spread_skill.pdf", fig)
 end
@@ -272,7 +278,7 @@ function fig_ranks(H)
     Label(fig[NQ + 1, 1:L], "rank of the truth among the 10 members (1 to 11), per lead";
           tellwidth = false, padding = (0, 0, 0, 0))
     Legend(fig[NQ + 2, 1:L], [PolyElement(color = (COL["LinReg1"], 0.55)), LineElement(color = COL["LinReg7"])],
-           ["LinReg1", "LinReg7"]; orientation = :horizontal)
+           [DISP["LinReg1"], DISP["LinReg7"]]; orientation = :horizontal)
     rowgap!(fig.layout, 3); colgap!(fig.layout, 3)
     savefig("baseline_rank_histograms.pdf", fig)
 end
@@ -353,15 +359,15 @@ function fig_sweep()
                [("dQ (prediction q*^n)", L"dQ", C_REF, :dash),
                 ("h = 1, λ = 0", L"h = 1", to_color("#9ECAE1"), :solid),
                 ("h = 2, λ = 0", L"h = 2", to_color("#4A98C9"), :solid),
-                ("h = 5, λ = 0 (LinReg1)", L"h = 5 \; \mathrm{(LinReg1)}", COL["LinReg1"], :solid),
+                ("h = 5, λ = 0 (LinReg1)", L"h = 5 \; \text{(unregularized baseline)}", COL["LinReg1"], :solid),
                 ("h = 7, λ = 0", L"h = 7", to_color("#08306B"), :dot)]),
               (L"\text{ridge, } h = 5",
                [("dQ (prediction q*^n)", L"dQ", C_REF, :dash),
-                ("h = 5, λ = 0 (LinReg1)", L"\lambda = 0 \; \mathrm{(LinReg1)}", COL["LinReg1"], :solid),
+                ("h = 5, λ = 0 (LinReg1)", L"\lambda = 0", COL["LinReg1"], :solid),
                 ("h = 5, λ = 1e-4", L"\lambda = 10^{-4}", to_color("#F3BB86"), :solid),
                 ("h = 5, λ = 1e-2", L"\lambda = 10^{-2}", to_color("#EC9A57"), :solid),
                 ("h = 5, λ = 0.1", L"\lambda = 0.1", to_color("#E27A2E"), :solid),
-                ("h = 5, λ = 1 (LinReg7)", L"\lambda = 1 \; \mathrm{(LinReg7)}", COL["LinReg7"], :solid),
+                ("h = 5, λ = 1 (LinReg7)", L"\lambda = 1", COL["LinReg7"], :solid),
                 ("h = 5, λ = 10", L"\lambda = 10", to_color("#7A2E00"), :solid)])]
     fig = Figure(size = (W, 470), figure_padding = (2, 6, 2, 2))
     for (b, (title, curves)) in enumerate(blocks)
@@ -403,13 +409,59 @@ function train_residual(name)
     return Y .- X * C
 end
 
+"""
+    ar2_nll(z, p1, p2)
+
+Exact Gaussian negative log-likelihood (constants dropped, innovation variance concentrated out) of the AR(2)
+`z_t = p1 z_{t-1} + p2 z_{t-2} + xi_t` for the demeaned series `z`: the first two values from the stationary
+distribution, the rest from the one-step conditionals. `Inf` outside the stationary region.
+"""
+function ar2_nll(z, p1, p2)
+    (p2 > -1 && p1 + p2 < 1 && p2 - p1 < 1) || return Inf
+    N = length(z)
+    g0 = (1 - p2) / ((1 + p2) * ((1 - p2)^2 - p1^2))     # stationary variance per unit innovation variance
+    g1 = p1 * g0 / (1 - p2)
+    det2 = g0^2 - g1^2
+    q2 = (g0 * z[1]^2 - 2g1 * z[1] * z[2] + g0 * z[2]^2) / det2   # z[1:2]' V^-1 z[1:2]
+    s = 0.0
+    @inbounds for t in 3:N
+        e = z[t] - p1 * z[t - 1] - p2 * z[t - 2]
+        s += e * e
+    end
+    return 0.5 * (log(det2) + N * log((q2 + s) / N))
+end
+
+"""
+    ar2_ml(x; nonneg = true)
+
+The AR(2) fitted by one-step (exact Gaussian) maximum likelihood, with the closures' restriction phi1 >= 0,
+phi2 <= 0 when `nonneg`: a grid over the stationary region, refined twice around the best point. On the
+regularized baseline's residual it agrees with an exact Kalman-filter ML with Nelder-Mead to 1e-4 (2026-11-19).
+"""
+function ar2_ml(x; nonneg = true)
+    z = x .- mean(x)
+    best = (Inf, 0.0, 0.0)
+    for (h, c1, c2, r) in ((0.01, 0.0, -0.5, 1.0), (0.001, NaN, NaN, 0.02), (0.0001, NaN, NaN, 0.002))
+        c1 = isnan(c1) ? best[2] : c1
+        c2 = isnan(c2) ? best[3] : c2
+        lo1, hi1 = c1 == 0.0 && r == 1.0 ? (nonneg ? 0.0 : -2.0, 2.0) : (c1 - r, c1 + r)
+        lo2, hi2 = r == 1.0 ? (-1.0, nonneg ? 0.0 : 1.0) : (c2 - r, c2 + r)
+        for p1 in lo1:h:hi1, p2 in lo2:h:hi2
+            nonneg && (p1 < 0 || p2 > 0) && continue
+            v = ar2_nll(z, p1, p2)
+            v < best[1] && (best = (v, p1, p2))
+        end
+    end
+    return best[2], best[3]
+end
+
 # `PAPER45_FIT_LAGS` (default 20, the closures' window) refits the AR(1) and AR(2) on lags 1..Lf, for
 # exploration only; the files then get the suffix `_L<Lf>` (2026-10-15).
 function fig_resacf(; L = 200, Lf = parse(Int, get(ENV, "PAPER45_FIT_LAGS", "20")))
     lags = 1:L                                   # log lag axis: lag 0 (= 1) is not drawn
     R = Dict(c => train_residual(c) for c in ("LinReg1", "LinReg7"))
     F7 = full_residual("LinReg7")                # its residual on 10-100 TU: the tail beyond the fit
-    fig = Figure(size = (W, 240), figure_padding = (2, 6, 2, 2))
+    fig = Figure(size = (W, 250), figure_padding = (2, 6, 2, 2))
     axs = qoi_axes(fig; LAGAX...)
     fig1 = Figure(size = (W, 230), figure_padding = (2, 6, 2, 2))
     axs1 = qoi_axes(fig1; LAGAX...)
@@ -439,13 +491,24 @@ function fig_resacf(; L = 200, Lf = parse(Int, get(ENV, "PAPER45_FIT_LAGS", "20"
         @printf("resacf: %-8s fit on lags 1-%d: max |fit - data| there AR(2) constrained %.3f, unconstrained %.3f, AR(1) %.3f
 ",
                 LABELS[i], Lf, maximum(abs, f2[w] .- a7[w]), maximum(abs, fu[w] .- a7[w]), maximum(abs, f1[w] .- a7[w]))
-        lines!(ax, lags, a1[2:end]; color = COL["LinReg1"], linewidth = 1.1)
+        # 2026-11-24 (Rik: "remove the unregularized baseline from this figure?", then "redraw the fig"): its
+        # residual is white (Fig. colour-sweep); a1 is still printed above.
         lines!(ax, lags, a7[2:end]; color = COL["LinReg7"], linewidth = 1.1)
         a7h = autocorr(F7.R[F7.ho, i], L)
         @printf("resacf: %-8s LinReg7 on 10-100 TU: rho1 %.2f, ACF at lags 20 / 50 / 100: %.2f / %.2f / %.2f (training %.2f / %.2f / %.2f; AR(2) %.2f / %.2f / %.2f)\n",
                 LABELS[i], a7h[2], a7h[21], a7h[51], a7h[101], a7[21], a7[51], a7[101], f2[21], f2[51], f2[101])
-        lines!(ax, lags, a7h[2:end]; color = (COL["LinReg7"], 0.45), linewidth = 1.1)
-        lines!(ax, lags, fu[2:end]; color = :gray55, linewidth = 0.6, linestyle = :dashdot)
+        # 2026-11-18 (Rik: "replace the unconstrained AR(2) fit by the AR(1) fit. besides I think we should
+        # remove the 10-100 TU data line"): the figure draws the constrained AR(2) and the AR(1); the
+        # unconstrained AR(2) and the 10-100 TU residual are still computed and printed above.
+        # 2026-11-19 (Rik: "We might want to show in fig B14 what an one-step AR fit looks like, to show why we
+        # need the ACF fits"; then "it needs fitted to 20 lags or ACF in the labels"): the AR(2) fitted by one-step
+        # likelihood, same restriction, on the regularized baseline's residual, drawn beside the two ACF fits.
+        m1, m2 = ar2_ml(R["LinReg7"][:, i])
+        fm = ar2_acf(m1, m2, L)
+        @printf("resacf-ml: %-8s AR(2) one-step likelihood (phi1 >= 0, phi2 <= 0) phi = (%.4f, %+.4f), max |fit - data| lags 1-20 %.3f (ACF fit %.3f), min ACF lags 1-40 %+.3f\n",
+                LABELS[i], m1, m2, maximum(abs, fm[w] .- a7[w]), maximum(abs, f2[w] .- a7[w]), minimum(fm[2:41]))
+        lines!(ax, lags, fm[2:end]; color = C_ML, linewidth = 1.0, linestyle = :dot)
+        lines!(ax, lags, f1[2:end]; color = :gray45, linewidth = 0.8, linestyle = :dashdot)
         lines!(ax, lags, f2[2:end]; color = C_REF, linewidth = 0.8, linestyle = :dash)
         # the AR(1) in a figure of its own (Rik, 2026-10-15: one plot with both fits is too much)
         ax1 = axs1[i]
@@ -456,17 +519,18 @@ function fig_resacf(; L = 200, Lf = parse(Int, get(ENV, "PAPER45_FIT_LAGS", "20"
             r, cc = pos(i)
             r == 2 ? (a.xlabel = "lag (steps)") : (a.xticklabelsvisible = false)
             cc == 1 ? (a.ylabel = "autocorrelation") : (a.yticklabelsvisible = false)
-            xlims!(a, 1, L); ylims!(a, -0.3, 1.02)
+            xlims!(a, 1, L); ylims!(a, a === ax ? -0.4 : -0.3, 1.02)   # the likelihood AR(2) dips to -0.36
         end
     end
-    Legend(fig[3, 1:3], [LineElement(color = COL["LinReg1"]), LineElement(color = COL["LinReg7"]),
-                         LineElement(color = (COL["LinReg7"], 0.45)),
+    Legend(fig[3, 1:3], [LineElement(color = COL["LinReg7"]),
                          LineElement(color = C_REF, linestyle = :dash),
-                         LineElement(color = :gray55, linestyle = :dashdot)],
-           ["LinReg1", "LinReg7", "LinReg7, 10–100 TU", "AR(2), constrained", "AR(2), unconstrained"];
+                         LineElement(color = :gray45, linestyle = :dashdot),
+                         LineElement(color = C_ML, linestyle = :dot, linewidth = 1.0)],
+           [DISP["LinReg7"], "AR(2), ACF fit (lags 1–20)", "AR(1), ACF fit (lags 1–20)",
+            "AR(2), one-step likelihood"];
            orientation = :horizontal, nbanks = 2)
     Legend(fig1[3, 1:3], [LineElement(color = COL["LinReg7"]), LineElement(color = C_REF, linestyle = :dash)],
-           ["LinReg7", "AR(1)"]; orientation = :horizontal, nbanks = 1)
+           [DISP["LinReg7"], "AR(1)"]; orientation = :horizontal, nbanks = 1)
     for f in (fig, fig1)
         rowgap!(f.layout, 3); colgap!(f.layout, 10)
     end
@@ -637,7 +701,7 @@ function fig_scale(; nbin = 10)
         rr, cc = pos(i)
         ax = axs[i]
         rr == 2 ? (ax.xlabel = L"q^{n*}_i / q_{\mathrm{ref},i}") : (ax.xticklabelsvisible = false)
-        cc == 1 ? (ax.ylabel = "spread / constant scale") : (ax.yticklabelsvisible = false)
+        cc == 1 ? (ax.ylabel = "std. dev. / constant") : (ax.yticklabelsvisible = false)
         xlims!(ax, 0.3, 2.1); ylims!(ax, 0.25, 2.1)
     end
     mk(c, filled) = MarkerElement(color = filled ? c : :white, strokecolor = c, strokewidth = 0.7,
@@ -646,7 +710,8 @@ function fig_scale(; nbin = 10)
            Any[[mk(COL["LinReg1"], true), LineElement(color = COL["LinReg1"])],
                [mk(COL["LinReg7"], true), LineElement(color = COL["LinReg7"])],
                mk(:gray35, true), mk(:gray35, false), LineElement(color = :gray55, linestyle = :dash)],
-           ["LinReg1", "LinReg7", "1–10 TU", "10–100 TU", "constant scale"]; orientation = :horizontal)
+           [DISP["LinReg1"], DISP["LinReg7"], "1–10 TU", "10–100 TU", "constant (MVG)"]; orientation = :horizontal,
+           nbanks = 2)                           # two rows: the paper's names do not fit one
     rowgap!(fig.layout, 3); colgap!(fig.layout, 10)
     savefig("colour_scale.pdf", fig)
 end
@@ -714,7 +779,7 @@ function fig_shape(name = "LinReg1"; zmax = 6.0, dz = 0.25)
     end
     Legend(fig[3, 1:3], [LineElement(color = :gray55), LineElement(color = COL[name]),
                          LineElement(color = C_REF, linestyle = :dash)],
-           ["÷ constant scale", "÷ power-law scale", L"\mathcal{N}(0,1)"]; orientation = :horizontal)
+           ["÷ constant std. dev.", "÷ power-law scale", L"\mathcal{N}(0,1)"]; orientation = :horizontal)
     rowgap!(fig.layout, 3); colgap!(fig.layout, 10)
     savefig("colour_shape_$(name).pdf", fig)
 end

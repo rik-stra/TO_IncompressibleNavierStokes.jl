@@ -234,7 +234,7 @@ function fig_scale(; nbin = 10)
     end
     mk(c, filled) = MarkerElement(color = filled ? c : :white, strokecolor = c, strokewidth = 0.7, marker = :circle, markersize = 4.5)
     els = Any[[mk(col, true), LineElement(color = col)] for (_, _, col) in sets]
-    labs = Any[name == "LinReg1" ? name : "CNN, $name" for (name, _, _) in sets]
+    labs = Any[name == "LinReg1" ? DISP[name] : "CNN, $name" for (name, _, _) in sets]   # DISP: plot_paper_secs45.jl
     append!(els, [mk(:gray35, true), mk(:gray35, false), LineElement(color = :gray55, linestyle = :dash)])
     append!(labs, ["1–10 TU", "10–100 TU", "constant scale"])
     Legend(fig[3, 1:3], els, labs; orientation = :horizontal, nbanks = 2)
