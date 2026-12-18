@@ -13,9 +13,11 @@
 # else (RMSE-trained networks, the linear models) the per-QoI sd of the model's residual on the fit rows.
 # Networks at their best validation iterate (`pred1` in pred.jld2: the search fit's predictions on every record row), seed
 # means over 1-3; the never-stopped wd-0 fits also at their last iterate (update 100 000) from the stored `last` scores,
-# where they exist. LinReg lambda = 0 and 1: refitted on the fit rows the way 5_train_LinReg.jl fits (`:normal` scaling on
-# the fitted window, target q^{n+1}, h = 5, exact ridge, intercept not penalized), checked against the deployed LinReg1 /
-# LinReg7 when fitted on the whole 1-10 TU window.
+# where they exist. LinReg lambda = 0 and 1: refitted on the fit rows the way 5_train_LinReg.jl fits (target q^{n+1}, h = 5,
+# exact ridge, intercept not penalized), checked against the deployed LinReg1 / LinReg7 when fitted on the whole 1-10 TU
+# window; in the deployed model's scaling (`:normal` on q over 1-10 TU), as `skip_heldout.jl` refits the nonlinear terms'
+# frozen models, so lambda = 1 is the same penalty in both blocks (2026-12-18, review round; before: `:normal` on the
+# fitted window). Least squares (lambda = 0) does not depend on the scaling.
 include(joinpath(@__DIR__, "plot_paper_secs45.jl"))
 const NF = joinpath(OUTD, "TO_LSTM", "step3", "stage1_paired_snellius", "netloss_fetch")
 const HSPEC = HistorySpec(; h = 5, n_qoi = NQ, hist_var = :q_star_q, include_predictor = true)
@@ -41,10 +43,10 @@ function split_rows(a, b)
 end
 dq(n) = REC["q"][:, n .+ 1] .- REC["q_star"][:, n]
 
-"LinReg (5_train_LinReg.jl's fit) on the record columns `fitc`, its `:normal` scaling fitted on q over `win`; returns a
-predictor of dQ (raw units) at columns n."
-function linreg_fit(fitc, lambda; win = (first(fitc), last(fitc)))
-    s = _normalise(REC["q"][:, win[1]:win[2]]; normalization = :normal)[2]
+"LinReg (5_train_LinReg.jl's fit) on the record columns `fitc`, in the scaling `scaling` or else a `:normal` scaling
+fitted on q over `win`; returns a predictor of dQ (raw units) at columns n."
+function linreg_fit(fitc, lambda; win = (first(fitc), last(fitc)), scaling = nothing)
+    s = scaling === nothing ? _normalise(REC["q"][:, win[1]:win[2]]; normalization = :normal)[2] : scaling
     X, Y, st = build_history(HSPEC, scale_input(REC["q_star"], s), scale_input(REC["q"], s))
     nn = st                                             # build_history on the whole record: row k is column st[k]
     rows = findall(in(Set(fitc)), nn)
@@ -125,11 +127,17 @@ for B in BLOCKS
                            sc[1].lastloss === :rmse ? @sprintf("%.3f", m(:lastval)) : "  -- ",
                            sc[1].lastloss === :crps ? @sprintf("%.3f", m(:lastval)) : "  -- ")
     end
-    for (nm, lam) in (("LinReg, l=0", 0.0), ("LinReg, l=1", 1.0))
-        f = linreg_fit(fitc, lam; win = (B.a, last(fitc)))
+    for (nm, lam, dep) in (("LinReg, l=0", 0.0, "LinReg1"), ("LinReg, l=1", 1.0, "LinReg7"))
+        sd_ = load(joinpath(OUTD, "TO_LRS", dep, "LinReg.jld2"), "scaling").in_scaling      # the deployed model's scaling
+        f = linreg_fit(fitc, lam; scaling = sd_)
         r = score(f.pred, fitc, valc, so)
         @printf("ROW %-8s | %-9s | --     | refit        | %.3f | %.3f | %.3f   (%.4f | %.4f | %.4f)\n", B.lab, nm, r.fit,
                 r.val, r.crps, r.fit, r.val, r.crps)
+        # the scaling fitted on the fitted window instead (the rows before 2026-12-18): no change for least squares
+        w = score(linreg_fit(fitc, lam; win = (B.a, last(fitc))).pred, fitc, valc, so)
+        @printf("    in the fitted window's scaling: %.4f | %.4f | %.4f\n", w.fit, w.val, w.crps)
+        lam == 0 && max(abs(w.fit - r.fit), abs(w.val - r.val), abs(w.crps - r.crps)) > 1e-9 &&
+            error("least squares depends on the scaling: $(w.val) against $(r.val)")
     end
     @printf("check: the best iterates' recomputed validation loss (and CRPS with the fit-row sd) within %.1e of the stored ones\n",
             maximum(dev))

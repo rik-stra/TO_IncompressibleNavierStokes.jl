@@ -1100,6 +1100,13 @@ locally (both phases, refusals) and `PLAN=1` on Snellius: 14 smokes, 70 long run
   0.6-1.3 % above at wd 0.3); 1-64.2 / 64.2-80 TU unchanged at three decimals (LinReg lambda = 0 1.143 | 1.205 | 0.666,
   lambda = 1 1.831 | 1.926 | 1.069, CNN RMSE 1.151 | 1.218 | 0.673, CNN CRPS 1.144 | 1.219 | 0.673). Fig. net-fitrows
   regenerated (`analysis/figures/paper/net_fitrows_curves.pdf`).
+- **Table net-loss's lambda = 1 rows in the deployed scaling** (2026-12-18, review round: "Rescore Table C.1's lambda = 1
+  row with the deployed scaling"): `netloss_table.jl` refits both LinReg rows in the deployed LinReg1 / LinReg7's scaling
+  (`:normal` on q over 1-10 TU), as `skip_heldout.jl` refits the terms' frozen models; before, `:normal` on the fitted
+  window. Fit | val RMSE | val CRPS: lambda = 1, 1-8.2 / 8.2-10 TU 2.939 | 2.879 | 1.620 (before 3.012 | 2.946 | 1.658;
+  now the terms' frozen LinReg7 of Table nc-val exactly, 2.8792 / 1.6199); 1-64.2 / 64.2-80 TU 1.854 | 1.950 | 1.082
+  (before 1.831 | 1.926 | 1.069). lambda = 0 unchanged in both blocks (least squares; checked to 1e-9). The bold and
+  "no seed passes least squares" unchanged; Fig. net-fitrows (least squares only) unaffected.
 
 ## Checks
 

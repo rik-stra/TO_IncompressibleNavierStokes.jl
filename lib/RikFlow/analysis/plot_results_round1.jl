@@ -519,6 +519,26 @@ fig_spread_merged() = spread_figure(SPREAD_MERGED, SPREAD_MERGED_NAME, "results_
 # Two columns again (2026-12-07, the Sec. 7 reading session; Rik: "maybe we drop fig 9 or at least the 'collapsing
 # closure'", "Yes, all"): rec7_crps's column, density and KS dropped (Sec. 7.5 cites its table for its long runs).
 #   results_s4_traj.pdf          `--step s4 traj`; `drop=LinReg1_nt` leaves LinReg° out of the distributions
+# A zoom (2026-12-18, review round: the trajectories over 40-60 TU only, the distributions and KS still of the full
+# 100 TU, LinReg° left out): `tw` the trace panels' time window, at a stride that keeps the full figure's points per
+# panel width.
+#   results_s4_traj_zoom.pdf     `--step s4 zoom`
+# The same zoom for the two baselines (2026-12-18, review round): λ = 0 and λ = 1 as the columns, their deployed
+# long runs, the densities of the reference and the two baselines, each baseline's KS; λ = 0 in its own colour.
+#   results_s4_traj_zoom_baselines.pdf   `--step s4 zoombase`
+# The closures' zoom with a third trace column, λ = 1 (2026-12-18, review round), its KS beside the closures'.
+#   results_s4_traj_zoom_lam1.pdf        `--step s4 zoomlam1`
+#   results_s4_traj_zoom_lam1_80.pdf     `--step s4 zoomlam1_80`, the same on 80-100 TU
+# The same with LinReg^E, λ = 1 (Splice1_E0x7) in λ = 1's place, in the trace column and the densities, in its
+# colour of the tie-back figures (OKLab distance to the two closures' colours >= 22 for normal, protan, deutan and
+# tritan vision).
+#   results_s4_traj_zoom_linrege.pdf     `--step s4 zoomlinrege`
+# The same with hindcast fans in the trace panels (2026-12-18, review round): each closure's ten members (the deployed
+# seed's D6 hindcasts, Table 4's), drawn as Fig. 2 draws them (members from the end of the warm-up, a dashed line at
+# the forecast start); the densities and KS still of the long runs. The fans tile the window without overlap (review
+# round: "use non-overlapping hindcasts"; `tile_ics`). `fans` maps a column to its D6 directory, `fan_t` the IC times
+# or :tile.
+#   results_s4_fans_linrege.pdf          `--step s4 fanslinrege`
 # --------------------------------------------------------------------------------------------------
 # colours: CCOL (plot_paper_secs45.jl), one per closure in every figure
 const S4_TRAJ = (("LinReg1_nt", "TO_LRS/LinReg1_nt", CCOL["LinReg1_nt"], :dash),
@@ -532,36 +552,112 @@ const S4_TRAJ_NAME = Dict("LinReg1_nt" => "LinReg° ○", S4_N1 => S4_NAME[S4_N1
                           "LinReg7" => DISP["LinReg7"], S4_N7 => rich(lam(1), " + CNN term ○"))
 const S4_TRAJ_TITLE = Dict(S4_N1 => (S4_TRAJ_NAME[S4_N1], "trained with its own noise"),
                            S4_N7 => (S4_TRAJ_NAME[S4_N7], "trained with its own noise"))
+# the layout of the closures' figure, and with λ = 1 as a third trace column:
+# (sets, columns, legend rows, names, column titles)
+const S4_CLOS = (S4_TRAJ, S4_TRAJ_COLS, S4_TRAJ_ROWS, S4_TRAJ_NAME, S4_TRAJ_TITLE)
+const S4_LAM1 = (S4_TRAJ, (S4_TRAJ_COLS..., "LinReg7"), S4_TRAJ_ROWS, S4_TRAJ_NAME,
+                 merge(S4_TRAJ_TITLE, Dict("LinReg7" => (lam(1), "regularized baseline"))))
+const LINREGE = rich("LinReg", superscript("E"), ", ", lam(1))
+const S4_LINE = ((("E0x7", "TO_LRS/Splice1_E0x7", CCOL["E0x7"], :dash),
+                  (S4_N1, S3_DIR * S4_N1, CCOL["nt1_main"], :solid),
+                  (S4_N7, S3_DIR * S4_N7, CCOL["nt7_main"], :solid)),
+                 (S4_TRAJ_COLS..., "E0x7"), (("E0x7",), S4_TRAJ_COLS), merge(S4_TRAJ_NAME, Dict("E0x7" => LINREGE)),
+                 merge(S4_TRAJ_TITLE, Dict("E0x7" => (LINREGE, rich("ridge on ", rich("E"; font = :italic),
+                                                                     subscript("[0,6]"), " alone")))))
+# the baselines' variant
+const S4_BASE = ((("LinReg1", "TO_LRS/LinReg1", CCOL["LinReg1"], :solid),
+                  ("LinReg7", "TO_LRS/LinReg7", CCOL["LinReg7"], :solid)),
+                 ("LinReg1", "LinReg7"), (("LinReg1", "LinReg7"),), DISP,
+                 Dict("LinReg1" => (lam(0), "unregularized baseline"), "LinReg7" => (lam(1), "regularized baseline")))
 
 "Mean and sd of the pooled runs `rs` over the reference's, QoI `i`."
 pooled_ratios(rs, ref, i) = (x = reduce(vcat, (r[i, :] for r in rs));
                              (mean(x) / mean(ref[i, :]), std(x) / std(ref[i, :])))
 
-function fig_s4_traj(; stride = 20, nbin = 60, drop = ())
-    sets = [s for s in S4_TRAJ if !(s[1] in drop)]
+"""
+The grid ICs of the hindcasts in `dir` whose fans tile the window `tw` without overlap: the first IC whose forecast
+(after the warm-up) starts at or after `tw[1]`, each next one the first whose forecast starts at or after the previous
+fan's end, until a fan would run past `tw[2]`.
+"""
+function tile_ics(dir, tw; tol = 1e-9)
+    ens = load_members(dir)
+    nwarm, ncol = jldopen(f -> (f["nwarm"], size(f["q"], 2)), last(first(ens.files[first(ens.ks)])))
+    out, free = Float64[], tw[1]
+    for tk in sort(ens.t)
+        t0, t1 = tk + nwarm * DT, tk + (ncol - 1) * DT
+        t0 >= free - tol || continue
+        t1 <= tw[2] + tol || break
+        push!(out, tk); free = t1
+    end
+    return Tuple(out)
+end
+
+function fig_s4_traj(; stride = 20, nbin = 60, drop = (), tw = nothing, file = nothing,
+                     layout = S4_CLOS, fans = nothing, fan_t = (40.25, 45.0, 50.0, 54.75))
+    table, cols, legrows, names, titles = layout
+    sets = [s for s in table if !(s[1] in drop)]
     sty = Dict(k => (c, ls) for (k, _, c, ls) in sets)
     runs = Dict(k => [Float64.(r.q) for r in longruns(d)] for (k, d, _, _) in sets)
     ref = TRUTH.q
     t = (0:stride:(size(ref, 2) - 1)) .* DT
+    it = tw === nothing ? eachindex(t) : findall(x -> tw[1] <= x <= tw[2], t)   # the trace panels' samples
+    @printf("s4 traj: %d samples of %d steps; t %.4f .. %.4f TU in the panels\n", length(t), size(ref, 2),
+            t[first(it)], t[last(it)])
     ks = Dict(k => ensemble_ks(runs[k], ref).per_qoi for k in keys(runs))
-    nc = length(S4_TRAJ_COLS)
+    nc = length(cols)
+    # the hindcast members per column: (t, q) from the end of the warm-up, and the forecast starts
+    fans !== nothing && fan_t === :tile && (fan_t = tile_ics(joinpath(OUTD, fans[first(cols)]), tw))
+    fan = fans === nothing ? nothing : Dict(map(cols) do k
+        ens = load_members(joinpath(OUTD, fans[k]))
+        sel = [ens.ks[j] for j in eachindex(ens.ks) if any(x -> isapprox(ens.t[j], x; atol = 1e-6), fan_t)]
+        length(sel) == length(fan_t) || error("$(fans[k]): ICs at $(fan_t) not all on the grid")
+        mem, t0s, ndiv = Any[], Float64[], 0
+        for kk in sel
+            for (_, p) in ens.files[kk]
+                d = jldopen(f -> (q = Float64.(f["q"]), n_k = f["n_k"], nwarm = f["nwarm"],
+                                  dv = haskey(f, "diverged") && f["diverged"] === true), p)
+                ndiv += d.dv
+                push!(mem, (t = ((d.n_k + d.nwarm):(d.n_k + size(d.q, 2) - 1)) .* DT, q = d.q[:, (d.nwarm + 1):end]))
+            end
+            push!(t0s, mem[end].t[1])
+        end
+        @printf("s4 fans: %-24s ICs %s (t_k %s TU), %d members, forecasts from %s TU, %.2f TU long, diverged %d\n",
+                fans[k], join(sel, ","), join((@sprintf("%.2f", ens.t[j]) for j in eachindex(ens.ks) if ens.ks[j] in sel), ", "),
+                length(mem), join((@sprintf("%.2f", x) for x in t0s), ", "), mem[1].t[end] - mem[1].t[1], ndiv)
+        k => (; mem, t0s)
+    end)
     fig = Figure(size = (W, 560), figure_padding = (2, 8, 2, 2))
+    axs = Any[]                                          # the first row's panels, for their printed widths
     for i in 1:NQ
         all_x = vcat(ref[i, :], (r[i, :] for k in keys(runs) for r in runs[k])...)
         lo, hi = extrema(all_x)
+        if fan !== nothing           # the y range is the long runs'; say if a member leaves it
+            flo, fhi = extrema(reduce(vcat, (m.q[i, :] for k in cols for m in fan[k].mem)))
+            (flo < lo || fhi > hi) && @printf("s4 fans: QoI %d members %.4g .. %.4g outside the range %.4g .. %.4g\n",
+                                              i, flo, fhi, lo, hi)
+            lo, hi = min(lo, flo), max(hi, fhi)
+        end
         pad = 0.04 * (hi - lo)
-        for (c, k) in enumerate(S4_TRAJ_COLS)
+        for (c, k) in enumerate(cols)
             col = sty[k][1]
             ax = Axis(fig[i, c]; ylabel = c == 1 ? QLAB[i] : "", yticklabelsvisible = c == 1,
-                      xticklabelsvisible = i == NQ, xlabel = i == NQ ? "t (TU)" : "", xticks = 0:50:100,
+                      xticklabelsvisible = i == NQ, xlabel = i == NQ ? "t (TU)" : "",
+                      xticks = tw === nothing ? (0:50:100) : (tw[1]:5:tw[2]),
                       xticklabelsize = 7, yticklabelsize = 7, ylabelsize = 9, xlabelsize = 9)
             # the runs in one plot object, NaN-separated, so one bitmap per panel (2026-12-11, review round: the PDF
             # held one per run); the reference as a vector line on top
-            xs = reduce(vcat, ([t; NaN] for _ in runs[k]))
-            ys = reduce(vcat, ([q[i, 1:stride:(length(t) * stride)]; NaN] for q in runs[k]))
+            if fan === nothing
+                xs = reduce(vcat, ([t[it]; NaN] for _ in runs[k]))
+                ys = reduce(vcat, ([q[i, 1:stride:(length(t) * stride)][it]; NaN] for q in runs[k]))
+            else
+                xs = reduce(vcat, ([m.t; NaN] for m in fan[k].mem))
+                ys = reduce(vcat, ([m.q[i, :]; NaN] for m in fan[k].mem))
+                vlines!(ax, fan[k].t0s; color = (:gray40, 0.8), linestyle = :dash, linewidth = 0.5)
+            end
             lines!(ax, xs, ys; color = (col, 0.5), linewidth = 0.4, rasterize = 3)
-            lines!(ax, t, ref[i, 1:stride:end]; color = C_REF, linewidth = 0.6)
-            xlims!(ax, 0, t[end]); ylims!(ax, lo - pad, hi + pad)
+            lines!(ax, t[it], ref[i, 1:stride:end][it]; color = C_REF, linewidth = 0.6)
+            xlims!(ax, something(tw, (0, t[end]))...); ylims!(ax, lo - pad, hi + pad)
+            i == 1 && push!(axs, ax)
         end
         axd = Axis(fig[i, nc + 1]; yticklabelsvisible = false, xticklabelsvisible = false,
                    xlabel = i == NQ ? "density" : "", xlabelsize = 9)
@@ -572,38 +668,41 @@ function fig_s4_traj(; stride = 20, nbin = 60, drop = ())
         for (k, _, col, ls) in sets          # mean models first, networks on top
             d = dens(reduce(vcat, (q[i, :] for q in runs[k])))
             dmax = max(dmax, maximum(d))
-            lines!(axd, d, mids; color = col, linestyle = ls, linewidth = k in S4_TRAJ_COLS ? 1.1 : 0.8)
+            lines!(axd, d, mids; color = col, linestyle = ls, linewidth = ls === :solid ? 1.1 : 0.8)
         end
         dr = dens(ref[i, :])
         lines!(axd, dr, mids; color = C_REF, linewidth = 1.0)
         # the networks' KS in ink, each beside a stroke of its colour (text never wears the series colour), in the
         # upper right, which the densities leave free
         text!(axd, 0.96, 0.98; text = "KS", space = :relative, align = (:right, :top), fontsize = 6)
-        for (j, k) in enumerate(S4_TRAJ_COLS)
+        for (j, k) in enumerate(cols)
             y = 0.93 - 0.085j
             text!(axd, 0.96, y; text = @sprintf("%.2f", ks[k][i]), space = :relative, align = (:right, :center),
                   fontsize = 6)
             lines!(axd, [0.52, 0.66], [y, y]; space = :relative, color = sty[k][1], linewidth = 1.6)
         end
         ylims!(axd, lo - pad, hi + pad); xlims!(axd, 0, 1.04 * max(dmax, maximum(dr)))
+        i == 1 && push!(axs, axd)
     end
     colsize!(fig.layout, nc + 1, Relative(0.18))
     le(k) = LineElement(color = sty[k][1], linestyle = sty[k][2], linewidth = 2.0)
     # two rows: the reference and the mean models, then the terms
     gl = GridLayout(fig[NQ + 1, 1:(nc + 1)])
-    for (r, keys_) in enumerate(S4_TRAJ_ROWS)
+    for (r, keys_) in enumerate(legrows)
         keys_ = filter(in(keys(sty)), keys_)
-        el = Any[le(k) for k in keys_]; lab = Any[S4_TRAJ_NAME[k] for k in keys_]
+        el = Any[le(k) for k in keys_]; lab = Any[names[k] for k in keys_]
         r == 1 && (pushfirst!(el, LineElement(color = C_REF, linewidth = 2.0)); pushfirst!(lab, "reference"))
+        r == 1 && fan !== nothing && (push!(el, LineElement(color = (:gray40, 0.8), linestyle = :dash, linewidth = 1.0));
+                                      push!(lab, "forecast start"))
         Legend(gl[r, 1], el, lab; orientation = :horizontal, labelsize = 8, patchsize = (16, 6), colgap = 10,
                tellwidth = false, halign = :left, framevisible = false, padding = (0, 0, 0, 0))
     end
     rowgap!(gl, 2)
     # column titles, two lines as two Labels in a row above (a line break in rich text leaves a blank line
     # between); fig[0, c] prepends that row, so it comes after the legend's fig[NQ + 1, ...]
-    for (c, k) in enumerate(S4_TRAJ_COLS)
+    for (c, k) in enumerate(cols)
         tl = GridLayout(fig[0, c])
-        for (r, s) in enumerate(S4_TRAJ_TITLE[k])
+        for (r, s) in enumerate(titles[k])
             Label(tl[r, 1], s; fontsize = r == 1 ? 8 : 7, tellwidth = false, padding = (0, 0, 0, 0))
         end
         rowgap!(tl, 1)
@@ -612,14 +711,289 @@ function fig_s4_traj(; stride = 20, nbin = 60, drop = ())
     for c in 1:(nc - 1)                  # between the trace columns; the last trace column sits close to its densities
         colgap!(fig.layout, c, 11)
     end
+    @printf("s4 traj: panel widths (pt) %s\n", join((@sprintf("%.0f", widths(a.scene.viewport[])[1]) for a in axs), " "))
     for (k, _, _, _) in sets
         rat = [pooled_ratios(runs[k], ref, i) for i in 1:NQ]
         @printf("s4 traj: %-30s KS %s (sum %.2f) | mean/ref %s | sd/ref %s\n", k,
                 join((@sprintf("%.3f", v) for v in ks[k]), " "), sum(ks[k]),
                 join((@sprintf("%.3f", r[1]) for r in rat), " "), join((@sprintf("%.3f", r[2]) for r in rat), " "))
     end
-    savefig(isempty(drop) ? "results_s4_traj.pdf" : "results_s4_traj_drop.pdf", fig)
+    savefig(something(file, isempty(drop) ? "results_s4_traj.pdf" : "results_s4_traj_drop.pdf"), fig)
 end
+
+# --------------------------------------------------------------------------------------------------
+# Step 4 in Fig. 2's form (2026-12-18, review round): the fans of the three closures of results_s4_fans_linrege.pdf
+# drawn as Fig. 2 (fig_fans, plot_paper_secs45.jl) draws the baselines', and their long-run distributions in a figure
+# of their own.
+#   results_s4_fans_fig2style.pdf   `--step s4 fans2`: every QoI (rows) for the three closures (columns; review round:
+#                                   "keep all six QoIs in the fan figure"), each row's y range fitted to its data and
+#                                   shared by the row (Z[0,6] too, Rik 2026-12-18: "also make the y axis of the first
+#                                   row fit the data"). Fig. 2's four ICs and x window (Rik 2026-12-18, after trying
+#                                   fans tiling the window: "go back to the same 4 ic in both plots")
+#   results_s4_fans_band.pdf        `--step s4 fansband`: the same with each fan as its median and shaded bands
+#                                   between member order statistics (Rik 2026-12-18: "what if you turn this into a
+#                                   mean with shaded confidence envelope"; then, the members being skewed, not
+#                                   Gaussian, "use quantiles"): the 2nd to (n-1)th member and the lowest to the
+#                                   highest, which hold a new realization with probability (n-3)/(n+1) and
+#                                   (n-1)/(n+1), whatever the distribution (64 % and 82 % for 10 members)
+#   baseline_fans_band.pdf          `--step s4 fig2band`: Fig. 2 itself (the baselines) drawn the same way
+#   results_s4_densities.pdf        `--step s4 dens`: the pooled long-run densities per QoI, the closures' KS
+#   results_s4_densities_kde.pdf    `--step s4 denskde`: the same as Gaussian KDEs (`kde_bandwidth`) with the two
+#                                   baselines added, dotted, without KS (2026-12-18, review round)
+#   results_s4_densities_kde015.pdf `--step s4 denskde015`: the same with a bandwidth of 0.15 reference sd
+# --------------------------------------------------------------------------------------------------
+"The baselines' hindcasts sit in the output folder or in analysis/output, as `hindcast` (plot_paper_secs45.jl) finds them."
+d6dir(name) = (p = joinpath(OUTD, "D6_$name"); isdir(p) ? p : joinpath(@__DIR__, "output", "D6_$name"))
+
+"The hindcast members of `name` at the ICs `tics`, from the end of the warm-up: (t, q) each, and the forecast starts."
+function fan_members(name, tics)
+    e = load_members(d6dir(name))
+    ks = [e.ks[j] for j in eachindex(e.ks) if any(x -> isapprox(e.t[j], x; atol = 1e-6), tics)]
+    length(ks) == length(tics) || error("$name lacks some of the ICs $(tics)")
+    mem, t0s, ncol = Any[], Float64[], 0
+    for k in ks, (_, p) in e.files[k]
+        d = jldopen(f -> (q = Float64.(f["q"]), n_k = f["n_k"], nwarm = f["nwarm"]), p)
+        push!(mem, (t = ((d.n_k + d.nwarm):(d.n_k + size(d.q, 2) - 1)) .* DT, q = d.q[:, (d.nwarm + 1):end]))
+        isempty(t0s) || last(t0s) != mem[end].t[1] ? push!(t0s, mem[end].t[1]) : nothing
+    end
+    length(unique(length(m.t) for m in mem)) == 1 || error("$name: members of unequal length (a divergence?)")
+    return (; mem, t0s)
+end
+
+const S4_FAN_COLS = ((S4_N1, S4_N1, CCOL["nt1_main"]), (S4_N7, S4_N7, CCOL["nt7_main"]),
+                     ("E0x7", "Splice1_E0x7", CCOL["E0x7"]))       # (key, D6 name, colour)
+
+"""
+The members of each fan (one IC) of `f` (`fan_members`), QoI `i`, sorted at each time: (t, the median, the lowest and
+highest, the 2nd lowest and 2nd highest, the number of members).
+"""
+fan_stats(f, i) = [(t = g[1].t, med = vec(median(Q; dims = 2)), lo1 = Q[:, 1], hi1 = Q[:, end], lo2 = Q[:, 2],
+                    hi2 = Q[:, end - 1], n = size(Q, 2))
+                   for g in (filter(m -> m.t[1] == t0, f.mem) for t0 in f.t0s)
+                   for Q in (sort(reduce(hcat, (m.q[i, :] for m in g)); dims = 2),)]
+
+"The fans of `f` in `ax`, QoI `i`: per fan the lowest to highest member, the 2nd to (n-1)th, the median (`lw` pt)."
+function fan_bands!(ax, f, i, col; lw = 0.8)
+    for st in fan_stats(f, i)
+        band!(ax, st.t, st.lo1, st.hi1; color = (col, 0.18), rasterize = 3)
+        band!(ax, st.t, st.lo2, st.hi2; color = (col, 0.38), rasterize = 3)
+        lines!(ax, st.t, st.med; color = col, linewidth = lw)
+    end
+end
+
+"What the shades of `fan_bands!` mean, in grey (the colours are the closures'), for fans of `n` members."
+band_legend!(gp, n) =
+    Legend(gp, [LineElement(color = C_REF, linewidth = 2.0), LineElement(color = :gray35, linewidth = 1.2),
+                PolyElement(color = (:gray35, 0.38)), PolyElement(color = (:gray35, 0.18)),
+                LineElement(color = (:gray40, 0.8), linestyle = :dash, linewidth = 1.0)],
+           ["reference", "median", @sprintf("2nd–%dth of %d (%.0f %%)", n - 1, n, 100 * (n - 3) / (n + 1)),
+            @sprintf("min–max (%.0f %%)", 100 * (n - 1) / (n + 1)), "forecast start"];
+           orientation = :horizontal, labelsize = 8, patchsize = (16, 6), colgap = 10, tellwidth = false,
+           halign = :left, framevisible = false, padding = (0, 0, 0, 0))
+
+"""
+Fig. 2 (`fig_fans`, plot_paper_secs45.jl) with each fan as its median and order-statistic bands, as
+results_s4_fans_band.pdf (Rik 2026-12-18: "also make a fig 2 version like this"): Z[0,6], the baselines' rows,
+Fig. 2's ICs, x window, colours, bold names and panel height (`rowh`, pt), the rows' y axes linked; a legend for the
+shades below.
+"""
+function fig_fans_band(; rows = (("LinReg1", COL["LinReg1"], DISP["LinReg1"]), ("LinReg7", COL["LinReg7"], DISP["LinReg7"])),
+                       qi = 1, tics = (10.25, 15.0, 20.0, 24.75), rowh = 91.0, file = "baseline_fans_band.pdf")
+    q_ref = TRUTH.q
+    fans = [fan_members(name, tics) for (name, _, _) in rows]
+    t0, t1 = fans[1].t0s[1] - 0.25 - 0.4, fans[1].mem[end].t[end] + 0.4
+    cr = max(1, round(Int, t0 / DT)):min(size(q_ref, 2), round(Int, t1 / DT) + 1)
+    fig = Figure(size = (W, 215), figure_padding = (2, 6, 2, 2))
+    axs = Axis[]
+    for (row, (f, (name, col, lab))) in enumerate(zip(fans, rows))
+        last_row = row == length(rows)
+        ax = Axis(fig[row, 1]; ylabel = QLAB[qi], xlabel = last_row ? "t (TU)" : "", xticklabelsvisible = last_row)
+        fan_bands!(ax, f, qi, col)
+        vlines!(ax, f.t0s; color = (:gray40, 0.8), linestyle = :dash, linewidth = 0.5)
+        lines!(ax, (cr .- 1) .* DT, q_ref[qi, cr]; color = C_REF, linewidth = 0.9)
+        text!(ax, 0.995, 0.03; text = lab, space = :relative, align = (:right, :bottom), color = col, font = :bold)
+        xlims!(ax, t0, t1)
+        rowsize!(fig.layout, row, Fixed(rowh))
+        push!(axs, ax)
+        @printf("fans band: %-8s members %.1f .. %.1f, %d fans of %s members\n", name,
+                extrema(reduce(vcat, (m.q[qi, :] for m in f.mem)))..., length(f.t0s),
+                join(unique(st.n for st in fan_stats(f, qi)), ","))
+    end
+    linkyaxes!(axs...)
+    band_legend!(fig[length(rows) + 1, 1], only(unique(st.n for f in fans for st in fan_stats(f, qi))))
+    rowgap!(fig.layout, 4)
+    resize_to_layout!(fig)
+    Makie.update_state_before_display!(fig)
+    fl = axs[1].finallimits[]
+    @printf("fans band: y %.1f .. %.1f, figure %.0f x %.0f pt\n", fl.origin[2], fl.origin[2] + fl.widths[2],
+            fig.scene.viewport[].widths...)
+    savefig(file, fig)
+end
+
+function fig_s4_fans_fig2(; tics = (10.25, 15.0, 20.0, 24.75), titles = S4_LINE[5], band = false)
+    @printf("s4 fans2: ICs at %s TU\n", join(tics, ", "))
+    fans = Dict(k => fan_members(name, tics) for (k, name, _) in S4_FAN_COLS)
+    f1 = fans[first(S4_FAN_COLS)[1]]
+    t0, t1 = f1.t0s[1] - 0.25 - 0.4, f1.mem[end].t[end] + 0.4
+    q_ref = TRUTH.q
+    cr = max(1, round(Int, t0 / DT)):min(size(q_ref, 2), round(Int, t1 / DT) + 1)
+    # thin lines and little white space, for the detail in the narrow panels (Rik 2026-12-18: "needs more detail. Can we
+    # make the black line narrower? can we still remove some white space?"): tighter padding, gaps and y margins
+    fig = Figure(size = (W, 560), figure_padding = (1, 3, 1, 1))
+    axs = Matrix{Axis}(undef, NQ, length(S4_FAN_COLS))
+    for i in 1:NQ, (c, (k, _, col)) in enumerate(S4_FAN_COLS)
+        ax = Axis(fig[i, c]; ylabel = c == 1 ? QLAB[i] : "", yticklabelsvisible = c == 1,
+                  xticklabelsvisible = i == NQ, xlabel = i == NQ ? "t (TU)" : "",
+                  xticklabelsize = 7, yticklabelsize = 7, ylabelsize = 9, xlabelsize = 9,
+                  yautolimitmargin = (0.02, 0.02))
+        if band               # per fan: the lowest to highest member, the 2nd to (n-1)th, the median
+            fan_bands!(ax, fans[k], i, col; lw = 0.6)
+        else                  # the members in one plot object, NaN-separated and rasterized, as the zoom figures'
+            xs = reduce(vcat, ([m.t; NaN] for m in fans[k].mem))
+            ys = reduce(vcat, ([m.q[i, :]; NaN] for m in fans[k].mem))
+            lines!(ax, xs, ys; color = (col, 0.45), linewidth = 0.5, rasterize = 3)
+        end
+        vlines!(ax, fans[k].t0s; color = (:gray40, 0.8), linestyle = :dash, linewidth = 0.5)
+        lines!(ax, (cr .- 1) .* DT, q_ref[i, cr]; color = C_REF, linewidth = 0.5)
+        xlims!(ax, t0, t1)
+        axs[i, c] = ax
+    end
+    for i in 1:NQ
+        linkyaxes!(axs[i, :]...)
+    end
+    for (c, (k, _, _)) in enumerate(S4_FAN_COLS)      # column titles, as the zoom figures'
+        tl = GridLayout(fig[0, c])
+        for (r, s) in enumerate(titles[k])
+            Label(tl[r, 1], s; fontsize = r == 1 ? 8 : 7, tellwidth = false, padding = (0, 0, 0, 0))
+        end
+        rowgap!(tl, 1)
+    end
+    band && band_legend!(fig[NQ + 1, 1:length(S4_FAN_COLS)],
+                         only(unique(st.n for k in keys(fans) for st in fan_stats(fans[k], 1))))
+    rowgap!(fig.layout, 2); colgap!(fig.layout, 4)
+    Makie.update_state_before_display!(fig)
+    for i in 1:NQ
+        ext = [m.q[i, :] for k in keys(fans) for m in fans[k].mem]      # the bands' outer edges are the members'
+        lo, hi = minimum(minimum.(ext)), maximum(maximum.(ext))
+        fl = axs[i, 1].finallimits[]
+        @printf("s4 fans2: %-9s %s %.4g .. %.4g, axis %.4g .. %.4g%s\n", LABELS[i], "members", lo, hi, fl.origin[2],
+                fl.origin[2] + fl.widths[2], lo < fl.origin[2] || hi > fl.origin[2] + fl.widths[2] ? "  OUTSIDE" : "")
+    end
+    @printf("s4 fans2: panel widths (pt) %s, height %.0f\n",
+            join((@sprintf("%.0f", axs[1, c].scene.viewport[].widths[1]) for c in axes(axs, 2)), " "),
+            axs[1, 1].scene.viewport[].widths[2])
+    savefig(band ? "results_s4_fans_band.pdf" : "results_s4_fans_fig2style.pdf", fig)
+end
+
+"""
+Gaussian kernel density of `x` at `grid`, bandwidth `h`: `x` binned on a grid 50 times finer than `h` first (exact to
+well within the line width), then the kernels summed.
+"""
+function kde_gauss(x, grid, h)
+    lo, hi = minimum(x) - 5h, maximum(x) + 5h
+    nb = ceil(Int, 50 * (hi - lo) / h)
+    w = (hi - lo) / nb
+    c = zeros(nb)
+    for v in x
+        c[clamp(floor(Int, (v - lo) / w) + 1, 1, nb)] += 1
+    end
+    xc = lo .+ ((1:nb) .- 0.5) .* w
+    nz = findall(>(0), c)
+    return [sum(c[j] * exp(-0.5 * ((g - xc[j]) / h)^2) for j in nz) for g in grid] ./ (length(x) * h * sqrt(2pi))
+end
+
+"""
+The KDE bandwidth of QoI `i`, shared by every curve of its panel: Silverman's rule of thumb, 0.9 min(sd, IQR/1.34)
+n_eff^(-1/5), on the reference, with the effective sample size n_eff = T / (2 T_int) of its T = 100 TU record
+(T_int: `correlation_time`, the ACF integrated to its first zero crossing; the steps are strongly autocorrelated, so
+Silverman's rule on all 40 001 steps would undersmooth).
+"""
+function kde_bandwidth(ref_i)
+    c = correlation_time(ref_i, DT; maxlag = 8000)
+    c.truncated && error("the reference's ACF does not cross zero within 20 TU")
+    neff = (length(ref_i) - 1) * DT / (2 * c.T_int)
+    sd, iqr = std(ref_i), (quantile(ref_i, 0.75) - quantile(ref_i, 0.25)) / 1.34
+    return (; h = 0.9 * min(sd, iqr) * neff^(-1 / 5), sd, T_int = c.T_int, neff)
+end
+
+"""
+Six panels, one per QoI (Fig. res-s4-longrun's densities, laid out by `pos`): the reference and the closures of
+`layout` (S4_LINE: the two CNN terms, LinReg^E dashed), pooled over the five long runs and every step; their KS.
+`extra` adds curves without KS (the baselines), `kde` draws Gaussian KDEs (one bandwidth per panel: `kde_bandwidth`,
+or `kde_sd` times the reference's sd) instead of `nbin`-bin histograms.
+"""
+function fig_s4_densities(; nbin = 60, layout = S4_LINE, extra = (), kde = false, kde_sd = nothing, legrows = layout[3],
+                          names = layout[4], file = "results_s4_densities.pdf")
+    sets, cols, _, _, _ = layout
+    allsets = (extra..., sets...)            # drawn in this order: the baselines, the mean models, the networks
+    ref = TRUTH.q
+    runs = Dict(k => [Float64.(r.q) for r in longruns(d)] for (k, d, _, _) in allsets)
+    ks = Dict(k => ensemble_ks(runs[k], ref).per_qoi for k in cols)
+    fig = Figure(size = (W, 300), figure_padding = (2, 8, 2, 2))
+    g = GridLayout(fig[1, 1])
+    for i in 1:NQ
+        r, c = pos(i)
+        ax = Axis(g[r, c]; xlabel = QLAB[i], ylabel = c == 1 ? "density" : "", yticklabelsvisible = false,
+                  xticklabelsize = 7, xlabelsize = 9, ylabelsize = 9)
+        lo, hi = extrema(vcat(ref[i, :], (q[i, :] for k in keys(runs) for q in runs[k])...))
+        if kde
+            bw = kde_bandwidth(ref[i, :])
+            kde_sd === nothing || (bw = merge(bw, (; h = kde_sd * bw.sd)))
+            @printf("s4 dens: %-9s KDE bandwidth %.4g = %.3f sd (T_int %.3f TU, n_eff %.1f)\n", LABELS[i], bw.h,
+                    bw.h / bw.sd, bw.T_int, bw.neff)
+            mids = range(lo, hi; length = 400)
+            dens = v -> kde_gauss(v, mids, bw.h)
+        else
+            edges = range(lo, hi; length = nbin + 1)
+            mids = (edges[1:(end - 1)] .+ edges[2:end]) ./ 2
+            dens = v -> [count(z -> a <= z < b, v) for (a, b) in zip(edges[1:(end - 1)], edges[2:end])] ./
+                        (length(v) * step(edges))
+        end
+        dmax = 0.0
+        for (k, _, col, ls) in allsets
+            d = dens(reduce(vcat, (q[i, :] for q in runs[k])))
+            dmax = max(dmax, maximum(d))
+            lines!(ax, mids, d; color = col, linestyle = ls, linewidth = ls === :solid ? 1.1 : ls === :dot ? 1.2 : 0.8)
+            # a rise toward the low end: an interior local maximum of the curve in the lowest 15 % of the x range
+            if kde && i in (5, 6)
+                low = findall(<(lo + 0.15 * (hi - lo)), mids)
+                bumps = [j for j in low[2:(end - 1)] if d[j] > d[j - 1] && d[j] > d[j + 1]]
+                @printf("s4 dens: %-9s %-16s low-end local maxima: %s\n", LABELS[i], k,
+                        isempty(bumps) ? "none" : join((@sprintf("%.4g", mids[j]) for j in bumps), ", "))
+            end
+        end
+        dr = dens(ref[i, :])
+        lines!(ax, mids, dr; color = C_REF, linewidth = 1.0)
+        # the KS in ink beside a stroke of the closure's colour, upper right (the densities are skewed to the right)
+        text!(ax, 0.97, 0.96; text = "KS", space = :relative, align = (:right, :top), fontsize = 6)
+        for (j, k) in enumerate(cols)
+            y = 0.92 - 0.085j
+            text!(ax, 0.97, y; text = @sprintf("%.2f", ks[k][i]), space = :relative, align = (:right, :center),
+                  fontsize = 6)
+            lines!(ax, [0.72, 0.82], [y, y]; space = :relative, color = Dict(s[1] => s[3] for s in sets)[k],
+                   linewidth = 1.6)
+        end
+        xlims!(ax, lo, hi); ylims!(ax, 0, 1.08 * max(dmax, maximum(dr)))
+    end
+    colgap!(g, 6); rowgap!(g, 4)
+    sty = Dict(k => (c, ls) for (k, _, c, ls) in allsets)
+    le(k) = LineElement(color = sty[k][1], linestyle = sty[k][2], linewidth = 2.0)
+    gl = GridLayout(fig[2, 1])
+    for (r, keys_) in enumerate(legrows)
+        el = Any[le(k) for k in keys_]; lab = Any[names[k] for k in keys_]
+        r == 1 && (pushfirst!(el, LineElement(color = C_REF, linewidth = 2.0)); pushfirst!(lab, "reference"))
+        Legend(gl[r, 1], el, lab; orientation = :horizontal, labelsize = 8, patchsize = (16, 6), colgap = 10,
+               tellwidth = false, halign = :left, framevisible = false, padding = (0, 0, 0, 0))
+    end
+    rowgap!(gl, 2); rowgap!(fig.layout, 3)
+    for k in cols
+        @printf("s4 dens: %-18s KS %s (sum %.2f)\n", k, join((@sprintf("%.3f", v) for v in ks[k]), " "), sum(ks[k]))
+    end
+    savefig(file, fig)
+end
+
+# the baselines as extra curves (2026-12-18, review round): dotted, in their paper colours, no KS
+const S4_DENS_BASE = (("LinReg1", "TO_LRS/LinReg1", CCOL["LinReg1"], :dot), ("LinReg7", "TO_LRS/LinReg7", CCOL["LinReg7"], :dot))
 
 if abspath(PROGRAM_FILE) == @__FILE__
     i = findfirst(==("--step"), ARGS)
@@ -648,6 +1022,33 @@ if abspath(PROGRAM_FILE) == @__FILE__
         "merged" in want && fig_spread_merged()
         "traj" in want && fig_s4_traj()
         "drop=LinReg1_nt" in want && fig_s4_traj(; drop = ("LinReg1_nt",))
+        "zoom" in want && fig_s4_traj(; drop = ("LinReg1_nt",), tw = (40, 60), stride = 4,
+                                      file = "results_s4_traj_zoom.pdf")
+        "zoombase" in want && fig_s4_traj(; layout = S4_BASE, tw = (40, 60), stride = 4,
+                                          file = "results_s4_traj_zoom_baselines.pdf")
+        "zoomlam1" in want && fig_s4_traj(; layout = S4_LAM1, drop = ("LinReg1_nt",), tw = (40, 60), stride = 4,
+                                          file = "results_s4_traj_zoom_lam1.pdf")
+        "zoomlam1_80" in want && fig_s4_traj(; layout = S4_LAM1, drop = ("LinReg1_nt",), tw = (80, 100), stride = 4,
+                                             file = "results_s4_traj_zoom_lam1_80.pdf")
+        "zoomlinrege" in want && fig_s4_traj(; layout = S4_LINE, tw = (40, 60), stride = 4,
+                                             file = "results_s4_traj_zoom_linrege.pdf")
+        "fanslinrege" in want && fig_s4_traj(; layout = S4_LINE, tw = (40, 60), stride = 4,
+                                             fans = Dict(S4_N1 => "D6_" * S4_N1, S4_N7 => "D6_" * S4_N7,
+                                                         "E0x7" => "D6_Splice1_E0x7"), fan_t = :tile,
+                                             file = "results_s4_fans_linrege.pdf")
+        "fans2" in want && fig_s4_fans_fig2()
+        "fansband" in want && fig_s4_fans_fig2(; band = true)
+        "fig2band" in want && fig_fans_band()
+        "dens" in want && fig_s4_densities()
+        "denskde" in want && fig_s4_densities(; extra = S4_DENS_BASE, kde = true,
+                                              legrows = (("LinReg1", "LinReg7"), ("E0x7", S4_N1, S4_N7)),
+                                              names = merge(S4_LINE[4], Dict("LinReg1" => DISP["LinReg1"])),
+                                              file = "results_s4_densities_kde.pdf")
+        # Rik 2026-12-18, after the Silverman version (0.31-0.36 sd): "Try 0.15 sd"
+        "denskde015" in want && fig_s4_densities(; extra = S4_DENS_BASE, kde = true, kde_sd = 0.15,
+                                                 legrows = (("LinReg1", "LinReg7"), ("E0x7", S4_N1, S4_N7)),
+                                                 names = merge(S4_LINE[4], Dict("LinReg1" => DISP["LinReg1"])),
+                                                 file = "results_s4_densities_kde015.pdf")
         exit()
     end
     if STEP == "s3a"
