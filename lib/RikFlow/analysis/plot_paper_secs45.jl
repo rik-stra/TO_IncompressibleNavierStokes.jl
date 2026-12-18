@@ -4,7 +4,8 @@
 #         lib/RikFlow/analysis/plot_paper_secs45.jl [fig ...]
 #
 # `fig` is any of fans, spread, ranks, step, resacf, dqacf (default: all). Vector PDFs sized for the
-# text width (450 pt, 8 pt type) go into PAPER_FIG_DIR (default analysis/figures/paper, gitignored):
+# text width (8 pt type) go into PAPER_FIG_DIR (default analysis/figures/paper, gitignored); into a paper's figs
+# folder only those its .tex files include, the rest into the default folder (`savefig`, 2026-12-16):
 #
 #   baseline_fans.pdf             LinReg1 and LinReg7 hindcast ensembles from the same ICs (Sec. 4.1)
 #   baseline_spread_skill.pdf     spread-skill ratio per (QoI, lead) cell, and the long-run ratio
@@ -37,7 +38,23 @@ using CairoMakie
 
 const OUTD = normpath(joinpath(@__DIR__, "..", "exp_square_HIT", "output"))
 const FIGDIR = get(ENV, "PAPER_FIG_DIR", joinpath(@__DIR__, "figures", "paper"))
-const W = 450                                          # text width, pt (a4wide)
+# Only the figures the paper uses go into its figs/ (2026-12-16, review round). When FIGDIR is a paper's figs folder
+# (a sections/ folder beside it), `savefig` writes a name that no live line of main.tex or sections/*.tex includes to
+# OFFDIR instead. Any other FIGDIR takes every figure.
+const OFFDIR = joinpath(@__DIR__, "figures", "paper")
+const PAPER_USES = let paper = dirname(rstrip(normpath(FIGDIR), ['/', '\\'])), sec = joinpath(paper, "sections")
+    if isdir(sec)
+        texs = [filter(endswith(".tex"), readdir(sec; join = true)); joinpath(paper, "main.tex")]
+        Set(m.captures[1] * ".pdf" for f in texs if isfile(f) for l in eachline(f) if !startswith(lstrip(l), "%")
+            for m in eachmatch(r"figs/([A-Za-z0-9_.\-]+?)(?:\.pdf)?\}", l))
+    else
+        nothing
+    end
+end
+"Where `savefig` writes `name`: FIGDIR, or OFFDIR for a name the paper in FIGDIR's parent does not include."
+inpaper(name) = PAPER_USES === nothing || name in PAPER_USES
+figpath(name) = joinpath(inpaper(name) ? FIGDIR : OFFDIR, name)
+const W = 424.6                                       # the paper's \textwidth, pt: figure text prints at its set size
 const NQ = 6
 const QLAB = [L"Z_{[0,6]}", L"E_{[0,6]}", L"Z_{[7,15]}", L"E_{[7,15]}", L"Z_{[16,32]}", L"E_{[16,32]}"]
 "Panel of QoI i in the 2 x 3 layout: Z in the top row, E below, one column per band."
@@ -47,11 +64,24 @@ const COL = Dict("LinReg1" => to_color("#0072B2"), "LinReg7" => to_color("#D55E0
                  "DDN" => to_color("#009E73"))
 const C_REF = to_color("#1a1a1a")
 const C_ML = to_color("#6A3D9A")   # Fig. colour-resacf: the AR(2) fitted by one-step likelihood (2026-11-19)
+# One colour per closure in every paper figure (2026-12-11, review round): a colour is shared only by closures that
+# never appear in the same figure, and by at most two. Keys: the internal names (LinReg1_nt is LinReg°; nt1_main,
+# nt7_main the CNN terms trained with their own noise on LinReg° and on λ = 1; G1-G4 the generators).
+const CCOL = Dict("LinReg1" => COL["LinReg1"], "G1" => COL["LinReg1"],
+                  "LinReg7" => COL["LinReg7"], "G2" => COL["LinReg7"],
+                  "LinReg1_nt" => to_color("#56B4E9"),
+                  "nt1_main" => to_color("#009E73"),
+                  "nt7_main" => to_color("#CC79A7"), "LinReg7_nt" => to_color("#CC79A7"),
+                  "G3_full" => to_color("#E69F00"), "LinReg7_ar2n" => to_color("#E69F00"),
+                  "E0x7" => to_color("#5B3A9E"),
+                  "G4_diag" => to_color("#882255"), "E0x7_ar2n" => to_color("#882255"))
 const CLOSURES = ("LinReg1", "LinReg7", "DDN")
+lam(v) = rich(rich("λ"; font = :italic), " = $v")
 # The paper's names (story.md S9, "Words + λ"; legends re-plotted 2026-11-18) wherever a legend or panel label
-# shows a closure; the internal names stay the keys (directories, colours, the printed lines).
-const DISP = Dict("LinReg1" => "unregularized baseline (λ = 0)", "LinReg7" => "regularized baseline (λ = 1)",
-                  "DDN" => "DDN")
+# shows a closure; the internal names stay the keys (directories, colours, the printed lines). The baselines as
+# "λ = 0 (unregularized baseline)" in every legend (2026-12-11, review round).
+const DISP = Dict{String,Any}("LinReg1" => rich(lam(0), " (unregularized baseline)"),
+                              "LinReg7" => rich(lam(1), " (regularized baseline)"), "DDN" => "DDN")
 
 set_theme!(merge(Theme(fontsize = 8, linewidth = 1.0,
                        Axis = (; xgridvisible = false, ygridvisible = false, spinewidth = 0.6,
@@ -62,15 +92,30 @@ set_theme!(merge(Theme(fontsize = 8, linewidth = 1.0,
                  theme_latexfonts()))
 
 function savefig(name, fig)
-    mkpath(FIGDIR)
-    p = joinpath(FIGDIR, name)
+    p = figpath(name)
+    mkpath(dirname(p))
     save(p, fig; pt_per_unit = 1)
-    @printf("wrote %s\n", p)
+    @printf("wrote %s%s\n", p, inpaper(name) ? "" : " (the paper does not include it, so not into $FIGDIR)")
+    return p
 end
 
 "A 2 x 3 grid of axes, one per QoI, laid out by `pos`."
 function qoi_axes(fig; kw...)
     return [Axis(fig[pos(i)...]; title = QLAB[i], kw...) for i in 1:NQ]
+end
+
+"""
+One block of a combined figure written on its own (2026-12-14, review round: subfigures): fix the rows of its
+2 x 3 panel grid `g` in `fig` to the heights the panels `axs` have in the combined figure's layout, and fit the
+figure's height to its content. The width stays W, so the columns come out as in the combined figure. The combined
+figure itself is laid out but not saved (2026-12-14, review round: the paper uses the block files only).
+"""
+function match_panels!(fig, g, axs)
+    for r in 1:2
+        rowsize!(g, r, Fixed(axs[findfirst(i -> pos(i)[1] == r, 1:NQ)].scene.viewport[].widths[2]))
+    end
+    resize_to_layout!(fig)
+    @printf("block on its own: %.1f x %.1f pt\n", fig.scene.viewport[].widths...)
 end
 
 # --------------------------------------------------------------------------------------------------
@@ -82,7 +127,9 @@ const REC = load(joinpath(@__DIR__, "data", "data_track_dns512_les64_Re2000.0_ts
 "The three baselines on the ICs all three keep, assembled on the paper's lead grid, with a member
 missing in one closure (lead-wise policy) left out of all three."
 function hindcast()
-    ens = Dict(c => load_members(joinpath(OUTD, "D6_$c")) for c in CLOSURES)
+    # the baselines' hindcasts sit in the output folder or in analysis/output, depending on the machine
+    d6(c) = (p = joinpath(OUTD, "D6_$c"); isdir(p) ? p : joinpath(@__DIR__, "output", "D6_$c"))
+    ens = Dict(c => load_members(d6(c)) for c in CLOSURES)
     ks = sort(intersect((e.ks for e in values(ens))...))
     grid = filter(<=(minimum(e.nlead for e in values(ens))), LEADS)
     @printf("hindcast: K = %d ICs (excluded %s), leads %s\n", length(ks),
@@ -355,11 +402,12 @@ function fig_sweep()
     d = load(joinpath(@__DIR__, "output", "colour_acf.jld2"))
     A = Dict(l => a for (l, a) in zip(d["labels"], d["acf_held"]))
     L = d["kmax"]; lags = 1:L
+    # panel a's h = 5 entry as just "h = 5": the panel is the λ = 0 sweep (2026-12-16, review round)
     blocks = [(L"\text{history length, } \lambda = 0",
                [("dQ (prediction q*^n)", L"dQ", C_REF, :dash),
                 ("h = 1, λ = 0", L"h = 1", to_color("#9ECAE1"), :solid),
                 ("h = 2, λ = 0", L"h = 2", to_color("#4A98C9"), :solid),
-                ("h = 5, λ = 0 (LinReg1)", L"h = 5 \; \text{(unregularized baseline)}", COL["LinReg1"], :solid),
+                ("h = 5, λ = 0 (LinReg1)", L"h = 5", COL["LinReg1"], :solid),
                 ("h = 7, λ = 0", L"h = 7", to_color("#08306B"), :dot)]),
               (L"\text{ridge, } h = 5",
                [("dQ (prediction q*^n)", L"dQ", C_REF, :dash),
@@ -369,10 +417,10 @@ function fig_sweep()
                 ("h = 5, λ = 0.1", L"\lambda = 0.1", to_color("#E27A2E"), :solid),
                 ("h = 5, λ = 1 (LinReg7)", L"\lambda = 1", COL["LinReg7"], :solid),
                 ("h = 5, λ = 10", L"\lambda = 10", to_color("#7A2E00"), :solid)])]
-    fig = Figure(size = (W, 470), figure_padding = (2, 6, 2, 2))
-    for (b, (title, curves)) in enumerate(blocks)
-        g = fig[2b - 1, 1] = GridLayout()
-        Label(g[0, 1:3], title; fontsize = 8, halign = :left, tellwidth = false)
+    # block b: its 2 x 3 panels in the grid g, its title above them unless `title = false`, its legend at `leg`
+    function block!(g, leg, b; title = true)
+        ttl, curves = blocks[b]
+        title && Label(g[0, 1:3], ttl; fontsize = 8, halign = :left, tellwidth = false)
         axs = [Axis(g[pos(i)...]; title = QLAB[i], LAGAX...) for i in 1:NQ]
         for i in 1:NQ
             ax = axs[i]
@@ -385,18 +433,30 @@ function fig_sweep()
             cc == 1 ? (ax.ylabel = "autocorrelation") : (ax.yticklabelsvisible = false)
             xlims!(ax, 1, L); ylims!(ax, -0.3, 1.02)
         end
-        Legend(fig[2b, 1], [LineElement(color = c, linestyle = ls) for (_, _, c, ls) in curves],
+        Legend(leg, [LineElement(color = c, linestyle = ls) for (_, _, c, ls) in curves],
                [lab for (_, lab, _, _) in curves]; orientation = :horizontal, nbanks = 1)
         rowgap!(g, 3); colgap!(g, 10)
-        for (key, _, _, _) in curves
-            a = A[key]
-            @printf("sweep: %-24s rho1 %s | ratio (1 + 2 sum, lags 1-%d) %s\n", key,
-                    join((@sprintf("%.2f", a[2, i]) for i in 1:NQ), " "), L,
-                    join((@sprintf("%.1f", 1 + 2sum(a[2:end, i])) for i in 1:NQ), " "))
-        end
+        return axs
+    end
+    fig = Figure(size = (W, 470), figure_padding = (2, 6, 2, 2))
+    axss = [block!(GridLayout(fig[2b - 1, 1]), fig[2b, 1], b) for b in eachindex(blocks)]
+    for (_, curves) in blocks, (key, _, _, _) in curves
+        a = A[key]
+        @printf("sweep: %-24s rho1 %s | ratio (1 + 2 sum, lags 1-%d) %s\n", key,
+                join((@sprintf("%.2f", a[2, i]) for i in 1:NQ), " "), L,
+                join((@sprintf("%.1f", 1 + 2sum(a[2:end, i])) for i in 1:NQ), " "))
     end
     rowgap!(fig.layout, 4)
-    savefig("colour_sweep_acf.pdf", fig)
+    # each block on its own, for subfigures (2026-12-14, review round): no title (the subcaption), the panels at
+    # their size in the combined figure, which is laid out but not saved
+    for (b, tag) in zip(eachindex(blocks), ("h", "ridge"))
+        fb = Figure(size = (W, 300), figure_padding = (2, 6, 2, 2))
+        g = fb[1, 1] = GridLayout()
+        block!(g, fb[2, 1], b; title = false)
+        rowgap!(fb.layout, 4)
+        match_panels!(fb, g, axss[b])
+        savefig("colour_sweep_acf_$tag.pdf", fb)
+    end
 end
 
 "The deployed model's residual on the training rows (steps 400-4000), as colour_tables.jl builds it."
@@ -526,7 +586,8 @@ function fig_resacf(; L = 200, Lf = parse(Int, get(ENV, "PAPER45_FIT_LAGS", "20"
                          LineElement(color = C_REF, linestyle = :dash),
                          LineElement(color = :gray45, linestyle = :dashdot),
                          LineElement(color = C_ML, linestyle = :dot, linewidth = 1.0)],
-           [DISP["LinReg7"], "AR(2), ACF fit (lags 1–20)", "AR(1), ACF fit (lags 1–20)",
+           [DISP["LinReg7"], "AR(2) fitted to the autocorrelation (lags 1–20)",
+            "AR(1) fitted to the autocorrelation (lags 1–20)",
             "AR(2), one-step likelihood"];
            orientation = :horizontal, nbanks = 2)
     Legend(fig1[3, 1:3], [LineElement(color = COL["LinReg7"]), LineElement(color = C_REF, linestyle = :dash)],
@@ -700,9 +761,9 @@ function fig_scale(; nbin = 10)
     for i in 1:NQ
         rr, cc = pos(i)
         ax = axs[i]
-        rr == 2 ? (ax.xlabel = L"q^{n*}_i / q_{\mathrm{ref},i}") : (ax.xticklabelsvisible = false)
+        rr == 2 ? (ax.xlabel = L"q^{n*}_i / q_{0,i}") : (ax.xticklabelsvisible = false)
         cc == 1 ? (ax.ylabel = "std. dev. / constant") : (ax.yticklabelsvisible = false)
-        xlims!(ax, 0.3, 2.1); ylims!(ax, 0.25, 2.1)
+        xlims!(ax, 0.3, 2.1); ylims!(ax, 0.2, 2.1)     # 0.2: the λ = 0 power laws in the middle and small scales
     end
     mk(c, filled) = MarkerElement(color = filled ? c : :white, strokecolor = c, strokewidth = 0.7,
                                   marker = :circle, markersize = 4.5)

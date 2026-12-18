@@ -49,10 +49,14 @@ const NOEXT = Tuple(filter(!isempty, strip.(split(get(ENV, "STAGE1_NOEXT", ""), 
 const CHAINS = ("nt1_rmse", "nt7_rmse", "cnn_rmse_nt")
 const NCAP = parse(Int, get(ENV, "STAGE1_NCAP", "6"))
 const WD_RECIPES = ("nt1_crps", "nt7_crps", "nt1_es", "nt7_es", "nt1_esdn", "nt7_esdn", "nt1_rmse", "nt7_rmse",
-                    "rec1_crps", "rec7_crps", "rec1_rmse", "rec7_rmse", "g1", "g2", "g3_full", "g3_diag", "g4_full",
-                    "g4_diag", "g1_nol", "g4_nol", "g2_nol", "g3_nol", "g3_diag_nol", "g4_diag_nol", "cnn_rmse", "cnn_crps",
-                    "cnn_rmse_nt", "cnn_crps_nt")
+                    "rec1_crps", "rec7_crps", "rec1_rmse", "rec7_rmse", "rec7_es", "rec1nt_crps", "rec1nt_es", "rec1nt_rmse",
+                    "g1", "g2", "g3_full", "g3_diag", "g4_full", "g4_diag", "g1_nol", "g4_nol", "g2_nol", "g3_nol", "g3_diag_nol",
+                    "g4_diag_nol", "cnn_rmse", "cnn_crps", "cnn_rmse_nt", "cnn_crps_nt")
 const TEND_RECIPES = ("tend80_rmse", "tend80_crps")
+# step3/stage1_g5 (run_stage1.sh G5TREE; Rik, 2026-12-08): the own-noise generators on lambda = 0, g5_nol (full) and
+# g5_diag_nol (diag), alone in their tree: the wd choice of the two, then their seeds, tie rule and gates
+const G5 = SUB == "step3/stage1_g5"
+const G5PAIR = ("g5_nol", "g5_diag_nol")
 
 """
 A chain's last round: its highest round present, if that round met the stop rule -- the largest |S_deploy sd / injected sd
@@ -89,7 +93,7 @@ have(rc, wds) = [(w, rs) for w in wds for rs in (seeds(rc, w),) if rs !== nothin
 
 if MODE == "wd"
     ext, chosen = String[], String[]
-    for rc in (WD_RECIPES..., TEND_RECIPES...)
+    for rc in (G5 ? G5PAIR : (WD_RECIPES..., TEND_RECIPES...))
         tend = rc in TEND_RECIPES
         grid = tend ? TENDGRID : WDGRID
         h = have(rc, grid)
@@ -139,6 +143,36 @@ gain(d) = (m = -mean(d); (; m, sd = std(d), pass = m > std(d)))          # the a
 differ(d) = abs(mean(d)) > std(d)
 fmt(d) = join((@sprintf("%+.4f", x) for x in d), " ")
 
+# step3/stage1_g5: the seed rule, the tie rule (reported: both versions run coupled, as asked) and the gates of the pair;
+# decisions.txt "G5_full ..." and "G5_diag ..." (export gen, skip LinReg1, as G1)
+if G5
+    g5lines, g5best = String[], Dict{String,Int}()
+    println("== seeds: the best of three by the own-loss score under own noise (8.2-10 TU, stage 1)")
+    for rc in G5PAIR
+        v = ownscore.(rescored(rc))
+        g5best[rc] = argmin(v)
+        @printf("   %-12s wd %-4s | %s | seed %d\n", rc, WD[rc], join((@sprintf("%.5f", x) for x in v), " "), g5best[rc])
+    end
+    a, b = rescored.(G5PAIR)
+    ds = [pdiff(a, b, e -> e.own.es), pdiff(a, b, e -> e.own.crps), pdiff(a, b, e -> e.own.vs)]
+    println("== the tie rule (D6), reported (both versions run coupled: Rik, 2026-12-08)")
+    @printf("   %-11s vs %-11s | ES %s | CRPS %s | VS %s -> %s\n", G5PAIR..., fmt(ds[1]), fmt(ds[2]), fmt(ds[3]),
+            any(differ, ds) ? "both" : "g5_nol")
+    println("== the generators' gates (D7: reported): gate 1 per seed | coupling error under own noise per seed")
+    for rc in G5PAIR
+        e = rescored(rc)
+        @printf("   %-12s | gate 1 %s | coupling %s\n", rc, join((x.gate1 ? "pass" : "FAIL" for x in e), " "),
+                join((@sprintf("%.3f", x.own.coupling) for x in e), " "))
+    end
+    for (name, rc) in (("G5_full", "g5_nol"), ("G5_diag", "g5_diag_nol"))
+        push!(g5lines, "$name $rc $(WD[rc]) $(g5best[rc]) gen skip=LinReg1")
+    end
+    write(joinpath(D, "decisions.txt"), join(g5lines, "\n") * "\n")
+    println("== $SUB/decisions.txt:")
+    foreach(println, g5lines)
+    exit()
+end
+
 # the no-L refits beyond the rule's two arms (g1_nol, g4_nol), and the closure name of each no-L generator
 const NOLX = ("g2_nol", "g3_nol", "g3_diag_nol", "g4_diag_nol")
 const NOLNAME = Dict("g1_nol" => "G1", "g2_nol" => "G2", "g3_nol" => "G3_full", "g3_diag_nol" => "G3_diag",
@@ -149,7 +183,10 @@ const NOLHAVE = filter(hasres, collect(NOLX))
 lines = String[]
 best = Dict{String,Int}()
 println("== seeds: the best of three by the own-loss score under own noise (8.2-10 TU, stage 1)")
-for rc in ("nt1_crps", "nt7_crps", "nt1_es", "nt7_es", "nt1_esdn", "nt7_esdn", "nt1_rmse", "nt7_rmse", "g1", "g2", "g3_full",
+# rec7_crps, rec7_es (the nonlinear term on the recorded history, coupled by Rik's choice, not by these rules): their seeds
+# too, when rescored
+for rc in ("nt1_crps", "nt7_crps", "nt1_es", "nt7_es", "nt1_esdn", "nt7_esdn", "nt1_rmse", "nt7_rmse",
+           filter(hasres, ["rec7_crps", "rec7_es", "rec1nt_crps", "rec1nt_es"])..., "g1", "g2", "g3_full",
            "g3_diag", "g4_full", "g4_diag", "g1_nol", "g4_nol", NOLHAVE..., "cnn_rmse", "cnn_crps", "cnn_rmse_nt", "cnn_crps_nt")
     e = rescored(rc)
     v = ownscore.(e)

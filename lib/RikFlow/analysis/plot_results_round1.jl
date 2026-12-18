@@ -362,8 +362,9 @@ function fig_r1_dqacf(; L = 200)
     withenv("PAPER45_DQ_EXTRA" => DQ_EXTRA) do
         fig_dqacf(; L)
     end
-    mv(joinpath(FIGDIR, "colour_dq_acf.pdf"), joinpath(FIGDIR, "results_$(STEP)_dqacf.pdf"); force = true)
-    fig_dqacf(; L, linrege = true)       # restore Fig. 6 (colour_dq_acf.pdf) as the paper has it
+    # `figpath`: where savefig put each name (the paper's figs/ only for figures the paper includes, 2026-12-16)
+    mv(figpath("colour_dq_acf.pdf"), figpath("results_$(STEP)_dqacf.pdf"); force = true)
+    fig_dqacf(; L, linrege = true)       # restore colour_dq_acf.pdf as Fig. colour-dq-acf had it
 end
 
 
@@ -398,12 +399,14 @@ marker)`), per QoI on the held-out hindcast with a 90 % IC-block interval, and t
 right; joint mask over all of them. `names[label]` is the legend. Shared by Figs res-s2b-spread (`--step s3c`)
 and res-s4-spread (`--step s4`).
 """
-function spread_figure(sets, names, file; tag, ylo = 0.3, nbanks = 1)
+function spread_figure(sets, names, file; tag, ylo = 0.3, nbanks = 1, bands = true, joint = true, rows = nothing)
     ens = Dict(s[1] => load_members(joinpath(OUTD, s[2])) for s in sets)
     ks = sort(intersect((e.ks for e in values(ens))...))
     grid = filter(<=(minimum(e.nlead for e in values(ens))), LEADS)
     asm = Dict(c => (restrict(ens[c], ks), assemble(restrict(ens[c], ks), TRUTH, grid)...) for c in keys(ens))
-    mask_joint!([asm[s[1]][2] for s in sets])
+    # joint = false: each closure on its own members (a diverged member drops out of its own closure only, from its
+    # stop on; `cell_moments` skips NaN members cell by cell), the scoring rule of the paper since 2026-12-01
+    joint && mask_joint!([asm[s[1]][2] for s in sets])
     t = asm[first(sets)[1]][1].t
     x = grid .* DT
     xl = 6.0
@@ -423,7 +426,7 @@ function spread_figure(sets, names, file; tag, ylo = 0.3, nbanks = 1)
                 join((@sprintf("%.2f", v) for v in lr.per_qoi), " "))
         for i in 1:NQ
             ax = axs[i]
-            band!(ax, x, lo[i, :], hi[i, :]; color = (col, 0.18))
+            bands && band!(ax, x, lo[i, :], hi[i, :]; color = (col, 0.18))
             lines!(ax, x, r[i, :]; color = col, linewidth = 1.1, linestyle = ls)
             scatter!(ax, x, r[i, :]; color = col, marker = mk, markersize = 4)
             scatter!(ax, [xl], [lr.per_qoi[i]]; color = col, marker = mk, markersize = 5)
@@ -439,9 +442,19 @@ function spread_figure(sets, names, file; tag, ylo = 0.3, nbanks = 1)
         r == 1 && (ax.xticklabelsvisible = false)
         cc == 1 ? (ax.ylabel = "spread-skill ratio") : (ax.yticklabelsvisible = false)
     end
-    Legend(fig[3, 1:3], [[LineElement(color = col, linestyle = ls), MarkerElement(color = col, marker = mk, markersize = 4)]
-                         for (_, _, _, col, ls, mk) in sets], [names[s[1]] for s in sets];
-           orientation = :horizontal, nbanks, tellheight = true)
+    el(s) = [LineElement(color = s[4], linestyle = s[5]), MarkerElement(color = s[4], marker = s[6], markersize = 4)]
+    if rows === nothing
+        Legend(fig[3, 1:3], [el(s) for s in sets], [names[s[1]] for s in sets]; orientation = :horizontal, nbanks,
+               tellheight = true)
+    else    # one legend row per group of closures (`rows`: vectors of labels), left-aligned
+        gl = GridLayout(fig[3, 1:3])
+        bylab = Dict(s[1] => s for s in sets)
+        for (r, labs) in enumerate(rows)
+            Legend(gl[r, 1], [el(bylab[c]) for c in labs], [names[c] for c in labs]; orientation = :horizontal,
+                   tellwidth = false, halign = :left, framevisible = false, padding = (0, 0, 0, 0))
+        end
+        rowgap!(gl, 1)
+    end
     rowgap!(fig.layout, 3); colgap!(fig.layout, 4)
     savefig(file, fig)
 end
@@ -456,19 +469,37 @@ fig_s3c_spread() = spread_figure(S3C_SPREAD, S3C_NAME, "results_s3c_spread.pdf";
 # validate_palette.js, all pairs, light: pass; CVD green-purple 7.6 and contrast < 3:1 for sky blue / purple ->
 # secondary encoding: skips dashed, networks solid, one marker each, and the legend).
 #   results_s4_spread.pdf
+# 2026-12-03 (the read-through session for Rik: "yes go ahead, regenerate the res-s4 figures"; reading point 79): the
+# stage-2 closures of Table 6 replace the step-4 networks: nt1_main (LinReg° + CNN term) and nt7_main (λ = 1 + CNN
+# term), both deployed with their learned sds and independent draws (card stage1_retrain.md), on their frozen models
+# LinReg1_nt and LinReg7; names as in Table 6 / Fig. 8 (LinReg° in figures, the text's noise-trained mean model).
 # --------------------------------------------------------------------------------------------------
+const S4_N1, S4_N7 = "stage1_nt1_main", "stage1_nt7_main"
 const S4_SPREAD = (("LinReg1_nt", "D6_LinReg1_nt", "TO_LRS/LinReg1_nt", to_color("#56B4E9"), :dash, :diamond),
-                   ("LinReg1_nt_CNN_crps_nt_head", "D6_LinReg1_nt_CNN_crps_nt_head",
-                    "TO_LSTM/step3/closures/LinReg1_nt_CNN_crps_nt_head", to_color("#009E73"), :solid, :circle),
+                   (S4_N1, "D6_" * S4_N1, "TO_LSTM/step3/closures/" * S4_N1, to_color("#009E73"), :solid, :circle),
                    ("LinReg7", "D6_LinReg7", "TO_LRS/LinReg7", COL["LinReg7"], :dash, :rect),
-                   ("LinReg7_CNN_crps_nt_headcorr", "D6_LinReg7_CNN_crps_nt_headcorr",
-                    "TO_LSTM/step3/closures/LinReg7_CNN_crps_nt_headcorr", to_color("#CC79A7"), :solid, :utriangle))
-const S4_NAME = Dict("LinReg1_nt" => "noise-trained mean model, λ = 0",
-                     "LinReg1_nt_CNN_crps_nt_head" => "+ nonlinear term, independent draws",
-                     "LinReg7" => "regularized baseline, λ = 1",
-                     "LinReg7_CNN_crps_nt_headcorr" => "+ nonlinear term, refitted corr.")
+                   (S4_N7, "D6_" * S4_N7, "TO_LSTM/step3/closures/" * S4_N7, to_color("#CC79A7"), :solid, :utriangle))
+# ○ as in Table 6: trained with its own noise (without it the name is the recorded-history term of Table 6)
+const S4_NAME = Dict("LinReg1_nt" => "LinReg° ○", S4_N1 => "LinReg° + CNN term ○",
+                     "LinReg7" => "λ = 1 (regularized baseline)", S4_N7 => "λ = 1 + CNN term ○")
 # LinReg7 reaches 0.28 at short leads (ylo 0.25); four names in two rows, one per skip (nbanks 2)
 fig_s4_spread() = spread_figure(S4_SPREAD, S4_NAME, "results_s4_spread.pdf"; tag = "s4", ylo = 0.25, nbanks = 2)
+
+# --------------------------------------------------------------------------------------------------
+# One spread-skill figure for Sec. 7.3 (2026-12-03, the read-through session for Rik: "merge them and drop the bands"):
+# Figs res-s2b-spread and res-s4-spread in one, without the interval bands, each closure on its own members (λ = 0
+# loses 3 of 900 members). Two colour families, as Fig. res-s4-longrun (the same five colours, validated there):
+# λ = 0 -> LinReg° -> LinReg° + CNN term, and λ = 1 -> λ = 1 + CNN term; one legend row per family.
+#   results_spread.pdf     `--step s4 merged`
+# --------------------------------------------------------------------------------------------------
+# (λ = 0's hindcast lives under analysis/output on the laptop, not exp_square_HIT/output)
+const SPREAD_MERGED = (("LinReg1", joinpath("..", "..", "analysis", "output", "D6_LinReg1"), "TO_LRS/LinReg1", COL["LinReg1"],
+                        :dot, :hexagon), S4_SPREAD[1],
+                       S4_SPREAD[2], S4_SPREAD[3], S4_SPREAD[4])
+const SPREAD_MERGED_NAME = merge(S4_NAME, Dict("LinReg1" => "λ = 0 (unregularized baseline)"))
+fig_spread_merged() = spread_figure(SPREAD_MERGED, SPREAD_MERGED_NAME, "results_spread.pdf"; tag = "merged",
+                                    ylo = 0.25, bands = false, joint = false,
+                                    rows = (("LinReg1", "LinReg1_nt", S4_N1), ("LinReg7", S4_N7)))
 
 # --------------------------------------------------------------------------------------------------
 # Step 4, long runs (2026-11-11, Rik: "add a plot with long run trajectories and the long term distributions for
@@ -480,26 +511,27 @@ fig_s4_spread() = spread_figure(S4_SPREAD, S4_NAME, "results_s4_spread.pdf"; tag
 # 7.6 and contrast < 3:1 for sky blue / purple, as Fig. res-s4-spread -> secondary encoding: networks solid, mean
 # models without a network dashed, the unregularized baseline dotted to part it from step 2b's sky blue; the
 # column titles). The paper's names (Table tab: res s4), grouped by skip as the table is.
-#   results_s4_traj.pdf          `--step s4 traj`; `drop=LinReg1_nt` leaves step 2b out of the distributions
+# Three columns (2026-12-03, the read-through session for Rik: "Three columns"): the two CNN terms trained with
+# their own noise and the λ = 1 term trained on the recorded history (rec7_crps, its five long runs of job
+# 29929079); in the distributions the reference, the regularized baseline, LinReg° and the three terms (λ = 0
+# left out), the KS of the three terms per panel; Table 6's names. rec7_crps in orange (Machado-CVD OKLab distance
+# over the five: no new pair below 8; the λ = 0 blue stays that model's colour in the other figures).
+# Two columns again (2026-12-07, the Sec. 7 reading session; Rik: "maybe we drop fig 9 or at least the 'collapsing
+# closure'", "Yes, all"): rec7_crps's column, density and KS dropped (Sec. 7.5 cites its table for its long runs).
+#   results_s4_traj.pdf          `--step s4 traj`; `drop=LinReg1_nt` leaves LinReg° out of the distributions
 # --------------------------------------------------------------------------------------------------
-const S4_TRAJ = (("LinReg1", "TO_LRS/LinReg1", COL["LinReg1"], :dot),
-                 ("LinReg1_nt", "TO_LRS/LinReg1_nt", to_color("#56B4E9"), :dash),
-                 ("LinReg1_nt_CNN_crps_nt_head", S3_DIR * "LinReg1_nt_CNN_crps_nt_head", to_color("#009E73"), :solid),
-                 ("LinReg7", "TO_LRS/LinReg7", COL["LinReg7"], :dash),
-                 ("LinReg7_CNN_crps_nt_headcorr", S3_DIR * "LinReg7_CNN_crps_nt_headcorr", to_color("#CC79A7"), :solid))
-const S4_TRAJ_COLS = ("LinReg1_nt_CNN_crps_nt_head", "LinReg7_CNN_crps_nt_headcorr")
-lam(v) = rich(rich("λ"; font = :italic), " = $v")
-const S4_TRAJ_GROUP = ((lam(0), ("LinReg1", "LinReg1_nt", "LinReg1_nt_CNN_crps_nt_head")),
-                       (lam(1), ("LinReg7", "LinReg7_CNN_crps_nt_headcorr")))
-# the names of Fig. res-s4-spread (S4_NAME); in the legend the group title carries the λ
-const S4_TRAJ_NAME = Dict("LinReg1" => "unregularized baseline", "LinReg1_nt" => "noise-trained mean model",
-                          "LinReg1_nt_CNN_crps_nt_head" => S4_NAME["LinReg1_nt_CNN_crps_nt_head"],
-                          "LinReg7" => "regularized baseline",
-                          "LinReg7_CNN_crps_nt_headcorr" => S4_NAME["LinReg7_CNN_crps_nt_headcorr"])
-const S4_TRAJ_TITLE = Dict("LinReg1_nt_CNN_crps_nt_head" => (rich("noise-trained mean model, ", lam(0)),
-                                                             S4_NAME["LinReg1_nt_CNN_crps_nt_head"]),
-                           "LinReg7_CNN_crps_nt_headcorr" => (rich("regularized baseline, ", lam(1)),
-                                                              S4_NAME["LinReg7_CNN_crps_nt_headcorr"]))
+# colours: CCOL (plot_paper_secs45.jl), one per closure in every figure
+const S4_TRAJ = (("LinReg1_nt", "TO_LRS/LinReg1_nt", CCOL["LinReg1_nt"], :dash),
+                 ("LinReg7", "TO_LRS/LinReg7", CCOL["LinReg7"], :dash),
+                 (S4_N1, S3_DIR * S4_N1, CCOL["nt1_main"], :solid),
+                 (S4_N7, S3_DIR * S4_N7, CCOL["nt7_main"], :solid))
+const S4_TRAJ_COLS = (S4_N1, S4_N7)
+# Table 6's names; the mean models in the first legend row, the terms in the second
+const S4_TRAJ_ROWS = (("LinReg7", "LinReg1_nt"), (S4_N1, S4_N7))
+const S4_TRAJ_NAME = Dict("LinReg1_nt" => "LinReg° ○", S4_N1 => S4_NAME[S4_N1],
+                          "LinReg7" => DISP["LinReg7"], S4_N7 => rich(lam(1), " + CNN term ○"))
+const S4_TRAJ_TITLE = Dict(S4_N1 => (S4_TRAJ_NAME[S4_N1], "trained with its own noise"),
+                           S4_N7 => (S4_TRAJ_NAME[S4_N7], "trained with its own noise"))
 
 "Mean and sd of the pooled runs `rs` over the reference's, QoI `i`."
 pooled_ratios(rs, ref, i) = (x = reduce(vcat, (r[i, :] for r in rs));
@@ -512,6 +544,7 @@ function fig_s4_traj(; stride = 20, nbin = 60, drop = ())
     ref = TRUTH.q
     t = (0:stride:(size(ref, 2) - 1)) .* DT
     ks = Dict(k => ensemble_ks(runs[k], ref).per_qoi for k in keys(runs))
+    nc = length(S4_TRAJ_COLS)
     fig = Figure(size = (W, 560), figure_padding = (2, 8, 2, 2))
     for i in 1:NQ
         all_x = vcat(ref[i, :], (r[i, :] for k in keys(runs) for r in runs[k])...)
@@ -522,57 +555,63 @@ function fig_s4_traj(; stride = 20, nbin = 60, drop = ())
             ax = Axis(fig[i, c]; ylabel = c == 1 ? QLAB[i] : "", yticklabelsvisible = c == 1,
                       xticklabelsvisible = i == NQ, xlabel = i == NQ ? "t (TU)" : "", xticks = 0:50:100,
                       xticklabelsize = 7, yticklabelsize = 7, ylabelsize = 9, xlabelsize = 9)
-            for q in runs[k]
-                lines!(ax, t, q[i, 1:stride:(length(t) * stride)]; color = (col, 0.5), linewidth = 0.4, rasterize = 3)
-            end
-            lines!(ax, t, ref[i, 1:stride:end]; color = C_REF, linewidth = 0.6, rasterize = 3)
+            # the runs in one plot object, NaN-separated, so one bitmap per panel (2026-12-11, review round: the PDF
+            # held one per run); the reference as a vector line on top
+            xs = reduce(vcat, ([t; NaN] for _ in runs[k]))
+            ys = reduce(vcat, ([q[i, 1:stride:(length(t) * stride)]; NaN] for q in runs[k]))
+            lines!(ax, xs, ys; color = (col, 0.5), linewidth = 0.4, rasterize = 3)
+            lines!(ax, t, ref[i, 1:stride:end]; color = C_REF, linewidth = 0.6)
             xlims!(ax, 0, t[end]); ylims!(ax, lo - pad, hi + pad)
         end
-        axd = Axis(fig[i, 3]; yticklabelsvisible = false, xticklabelsvisible = false,
+        axd = Axis(fig[i, nc + 1]; yticklabelsvisible = false, xticklabelsvisible = false,
                    xlabel = i == NQ ? "density" : "", xlabelsize = 9)
         edges = range(lo, hi; length = nbin + 1)
         mids = (edges[1:(end - 1)] .+ edges[2:end]) ./ 2
         dens(v) = [count(z -> a <= z < b, v) for (a, b) in zip(edges[1:(end - 1)], edges[2:end])] ./ (length(v) * step(edges))
+        dmax = 0.0
         for (k, _, col, ls) in sets          # mean models first, networks on top
-            lines!(axd, dens(reduce(vcat, (q[i, :] for q in runs[k]))), mids; color = col, linestyle = ls,
-                   linewidth = k in S4_TRAJ_COLS ? 1.1 : 0.8)
+            d = dens(reduce(vcat, (q[i, :] for q in runs[k])))
+            dmax = max(dmax, maximum(d))
+            lines!(axd, d, mids; color = col, linestyle = ls, linewidth = k in S4_TRAJ_COLS ? 1.1 : 0.8)
         end
-        lines!(axd, dens(ref[i, :]), mids; color = C_REF, linewidth = 1.0)
-        # the networks' KS in ink, each beside a stroke of its colour (text never wears the series colour)
-        text!(axd, 0.96, 0.97; text = "KS", space = :relative, align = (:right, :top), fontsize = 6.5)
+        dr = dens(ref[i, :])
+        lines!(axd, dr, mids; color = C_REF, linewidth = 1.0)
+        # the networks' KS in ink, each beside a stroke of its colour (text never wears the series colour), in the
+        # upper right, which the densities leave free
+        text!(axd, 0.96, 0.98; text = "KS", space = :relative, align = (:right, :top), fontsize = 6)
         for (j, k) in enumerate(S4_TRAJ_COLS)
-            y = 0.92 - 0.15j
+            y = 0.93 - 0.085j
             text!(axd, 0.96, y; text = @sprintf("%.2f", ks[k][i]), space = :relative, align = (:right, :center),
-                  fontsize = 6.5)
-            lines!(axd, [0.50, 0.64], [y, y]; space = :relative, color = sty[k][1], linewidth = 1.6)
+                  fontsize = 6)
+            lines!(axd, [0.52, 0.66], [y, y]; space = :relative, color = sty[k][1], linewidth = 1.6)
         end
-        ylims!(axd, lo - pad, hi + pad); xlims!(axd, 0, nothing)
+        ylims!(axd, lo - pad, hi + pad); xlims!(axd, 0, 1.04 * max(dmax, maximum(dr)))
     end
-    colsize!(fig.layout, 3, Relative(0.2))
+    colsize!(fig.layout, nc + 1, Relative(0.18))
     le(k) = LineElement(color = sty[k][1], linestyle = sty[k][2], linewidth = 2.0)
-    groups = [(g, filter(in(keys(sty)), ks_)) for (g, ks_) in S4_TRAJ_GROUP]
-    # one row per skip (a horizontal Legend puts its groups side by side), the reference after the last
-    gl = GridLayout(fig[NQ + 1, 1:3])
-    for (r, (g, keys_)) in enumerate(groups)
-        el = [[le(k) for k in keys_]]; lab = [[S4_TRAJ_NAME[k] for k in keys_]]; tit = Any[g]
-        if r == length(groups)
-            push!(el, [LineElement(color = C_REF, linewidth = 2.0)]); push!(lab, ["reference"]); push!(tit, " ")
-        end
-        # patches 16 pt (were 20): the first row's names would otherwise run past the right edge
-        Legend(gl[r, 1], el, lab, tit; orientation = :horizontal, titleposition = :left, labelsize = 8, titlesize = 8,
-               titlefont = :regular, patchsize = (16, 6), groupgap = 10, tellwidth = false, halign = :left)
+    # two rows: the reference and the mean models, then the terms
+    gl = GridLayout(fig[NQ + 1, 1:(nc + 1)])
+    for (r, keys_) in enumerate(S4_TRAJ_ROWS)
+        keys_ = filter(in(keys(sty)), keys_)
+        el = Any[le(k) for k in keys_]; lab = Any[S4_TRAJ_NAME[k] for k in keys_]
+        r == 1 && (pushfirst!(el, LineElement(color = C_REF, linewidth = 2.0)); pushfirst!(lab, "reference"))
+        Legend(gl[r, 1], el, lab; orientation = :horizontal, labelsize = 8, patchsize = (16, 6), colgap = 10,
+               tellwidth = false, halign = :left, framevisible = false, padding = (0, 0, 0, 0))
     end
-    rowgap!(gl, 1)
+    rowgap!(gl, 2)
     # column titles, two lines as two Labels in a row above (a line break in rich text leaves a blank line
     # between); fig[0, c] prepends that row, so it comes after the legend's fig[NQ + 1, ...]
     for (c, k) in enumerate(S4_TRAJ_COLS)
         tl = GridLayout(fig[0, c])
         for (r, s) in enumerate(S4_TRAJ_TITLE[k])
-            Label(tl[r, 1], s; fontsize = 8, tellwidth = false, padding = (0, 0, 0, 0))
+            Label(tl[r, 1], s; fontsize = r == 1 ? 8 : 7, tellwidth = false, padding = (0, 0, 0, 0))
         end
         rowgap!(tl, 1)
     end
-    rowgap!(fig.layout, 3); colgap!(fig.layout, 3); colgap!(fig.layout, 1, 10)
+    rowgap!(fig.layout, 3); colgap!(fig.layout, 3)
+    for c in 1:(nc - 1)                  # between the trace columns; the last trace column sits close to its densities
+        colgap!(fig.layout, c, 11)
+    end
     for (k, _, _, _) in sets
         rat = [pooled_ratios(runs[k], ref, i) for i in 1:NQ]
         @printf("s4 traj: %-30s KS %s (sum %.2f) | mean/ref %s | sd/ref %s\n", k,
@@ -606,6 +645,7 @@ if abspath(PROGRAM_FILE) == @__FILE__
     if STEP == "s4"
         want = isempty(args) ? ["spread"] : args
         "spread" in want && fig_s4_spread()
+        "merged" in want && fig_spread_merged()
         "traj" in want && fig_s4_traj()
         "drop=LinReg1_nt" in want && fig_s4_traj(; drop = ("LinReg1_nt",))
         exit()

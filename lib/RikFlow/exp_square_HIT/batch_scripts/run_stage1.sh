@@ -63,16 +63,31 @@ SUB=${STAGE1_SUB:-step3/stage1_own}
 # prep links every other recipe from step3/stage1_own (a fixed or no training noise: the two criteria coincide), and the
 # rules rerun on the whole tree. rec1_* keep their NOEXT; g3_nol / g3_diag_nol are decided again from their new grid.
 PAIREDTREE=step3/stage1_paired
-PREFIT=" nt1_crps nt7_crps nt1_es nt7_es nt1_esdn nt7_esdn cnn_crps_nt g3_full g3_diag g4_full g4_diag g3_nol g3_diag_nol g4_nol g4_diag_nol "
+PREFIT=" nt1_crps nt7_crps nt1_es nt7_es nt1_esdn nt7_esdn cnn_crps_nt g3_full g3_diag g4_full g4_diag g3_nol g3_diag_nol g4_nol g4_diag_nol rec7_es rec1nt_crps rec1nt_es rec1nt_rmse g5_nol g5_diag_nol "
 # Extensions in the paired tree (Rik, 2026-11-29: "run only the two G3 extensions"): g3_diag (to 0.1) and g3_nol (to 10)
 # only; the other seven at an edge are not extended -- their wd-0.1 fits in step3/stage1_own lost by 5-11 % and the
 # LinReg7 / CNN fits barely change with paired early stopping (no extension has won in the second pass)
-[ "$SUB" = $PAIREDTREE ] && export STAGE1_NOEXT=${STAGE1_NOEXT-rec1_crps,rec1_rmse,nt7_crps,nt7_esdn,cnn_crps_nt,g4_full,g4_diag,g4_nol,g4_diag_nol}
+# rec7_es is not extended either (Rik, 2026-11-30: "Yes, skip and rescore"; rec7_crps's own wd-0.1 fits lost by 19 %)
+[ "$SUB" = $PAIREDTREE ] && export STAGE1_NOEXT=${STAGE1_NOEXT-rec1_crps,rec1_rmse,nt7_crps,nt7_esdn,cnn_crps_nt,g4_full,g4_diag,g4_nol,g4_diag_nol,rec7_es}
 # STAGE1_SKIP ("<recipe>:<wd>:<seed> ..."): fits left out on purpose -- dropped from every stage's job list, and the wd
 # choice counts that wd with its other seeds (stage1_select.jl). In the paired tree g4_full wd 3 seed 1 (killed at the
 # 1-hour limit; wd 3 would need it at 0.655 against wd 0.3's mean 0.9910, every G4 fit >= 0.937; Rik, 2026-11-29: "Yes,
 # skip it")
 [ "$SUB" = $PAIREDTREE ] && export STAGE1_SKIP=${STAGE1_SKIP-g4_full:3:1}
+# step3/stage1_g5 (STAGE1_SUB; Rik, 2026-12-08, via the paper's read-through: "the generator on the plain lambda = 0 mean
+# model ... trained with its own noise, in two versions like G3/G4"): g5_nol and g5_diag_nol only, G3's no-L recipes with
+# SKIP = LinReg1 instead of LinReg1_nt, fitted as the paired tree's PREFIT (paired early stopping, the epoch refresh); the
+# same grid, extension rule, rescoring and seed rule, on their own (the rules: seeds, tie rule and gates of the pair)
+G5TREE=step3/stage1_g5
+# not extended (Rik, 2026-12-08: "Yes, no extension"): the grid's best wd is kept, even at an edge
+[ "$SUB" = $G5TREE ] && export STAGE1_NOEXT=${STAGE1_NOEXT-g5_nol,g5_diag_nol}
+# step3/stage1_ncval (STAGE1_SUB; 2026-12-18, review round): Table nc-val's networks on the recorded history refitted in
+# home, the scratch purge having taken the paired tree's (same recipes and code, checked against their stored validation
+# losses), and rec1nt_rmse's grid; fitted as the paired tree's PREFIT; STAGE1_ONLY lists the fits
+NCVTREE=step3/stage1_ncval
+# rec1nt_rmse is not extended (2026-12-18, review round: "we do not extend the weightdecay grid for rec1nt_rmse"): the
+# grid's best wd is kept, even at an edge
+[ "$SUB" = $NCVTREE ] && export STAGE1_NOEXT=${STAGE1_NOEXT-rec1nt_rmse}
 FIRST=step3/stage1
 OUT=exp_square_HIT/output/TO_LSTM/$SUB
 NCAP=6                                   # a chain's last possible round (the stop rule ends most before)
@@ -96,9 +111,17 @@ recipe_env0() {
         nt7_rmse)   echo "RIKFLOW_CNN_LOSS=rmse $rec RIKFLOW_CNN_INNOISE=fixed RIKFLOW_MLP_SKIP=LinReg7" ;;
         rec1_crps)  echo "RIKFLOW_CNN_LOSS=crps $rec RIKFLOW_CNN_HEAD=inj RIKFLOW_CNN_INNOISE_SIGMA=lrs:LinReg1 RIKFLOW_MLP_SKIP=LinReg1" ;;
         rec7_crps)  echo "RIKFLOW_CNN_LOSS=crps $rec RIKFLOW_CNN_HEAD=inj RIKFLOW_CNN_INNOISE_SIGMA=lrs:LinReg7 RIKFLOW_MLP_SKIP=LinReg7" ;;
+        # the energy-score twin on the recorded history (Rik, 2026-11-30: "train and deploy rec7_crps and rec7_es"): a
+        # full head, no history noise; coupled with the learned sds and the correlation of its residual (headcorr)
+        rec7_es)    echo "RIKFLOW_CNN_LOSS=es $rec RIKFLOW_CNN_HEAD=inj RIKFLOW_CNN_INNOISE_SIGMA=lrs:LinReg7 RIKFLOW_MLP_SKIP=LinReg7" ;;
+        # the same pair on the noise-trained lambda = 0 model (Rik, 2026-11-30: "also do this for the noise trained linreg1")
+        rec1nt_crps) echo "RIKFLOW_CNN_LOSS=crps $rec RIKFLOW_CNN_HEAD=inj RIKFLOW_CNN_INNOISE_SIGMA=lrs:LinReg1_nt RIKFLOW_MLP_SKIP=LinReg1_nt" ;;
+        rec1nt_es)  echo "RIKFLOW_CNN_LOSS=es $rec RIKFLOW_CNN_HEAD=inj RIKFLOW_CNN_INNOISE_SIGMA=lrs:LinReg1_nt RIKFLOW_MLP_SKIP=LinReg1_nt" ;;
         rec1_rmse)  echo "RIKFLOW_CNN_LOSS=rmse $rec RIKFLOW_MLP_SKIP=LinReg1" ;;
         rec7_rmse)  echo "RIKFLOW_CNN_LOSS=rmse $rec RIKFLOW_MLP_SKIP=LinReg7" ;;
-        g1)         echo "$gen RIKFLOW_MLP_SKIP=LinReg1 RIKFLOW_CNN_GEN_HIST=recorded" ;;
+        # rec1nt_crps's RMSE twin, offline only (2026-12-17, review round: the validation table's four versions per frozen model)
+        rec1nt_rmse) echo "RIKFLOW_CNN_LOSS=rmse $rec RIKFLOW_MLP_SKIP=LinReg1_nt" ;;
+        g1)        echo "$gen RIKFLOW_MLP_SKIP=LinReg1 RIKFLOW_CNN_GEN_HIST=recorded" ;;
         g2)         echo "$gen RIKFLOW_MLP_SKIP=LinReg7 RIKFLOW_CNN_GEN_HIST=recorded" ;;
         g3_full)    echo "$gen RIKFLOW_MLP_SKIP=LinReg1_nt RIKFLOW_CNN_GEN_HIST=owntot" ;;
         g3_diag)    echo "$gen RIKFLOW_MLP_SKIP=LinReg1_nt RIKFLOW_CNN_GEN_HIST=owntot RIKFLOW_CNN_GEN_HIST_DIAG=1" ;;
@@ -113,6 +136,9 @@ recipe_env0() {
         g3_nol)     echo "$gen RIKFLOW_MLP_SKIP=LinReg1_nt RIKFLOW_CNN_GEN_HIST=owntot RIKFLOW_CNN_GEN_NOL=1 RIKFLOW_CNN_GEN_OUTINIT=random" ;;
         g3_diag_nol) echo "$gen RIKFLOW_MLP_SKIP=LinReg1_nt RIKFLOW_CNN_GEN_HIST=owntot RIKFLOW_CNN_GEN_HIST_DIAG=1 RIKFLOW_CNN_GEN_NOL=1 RIKFLOW_CNN_GEN_OUTINIT=random" ;;
         g4_diag_nol) echo "$gen RIKFLOW_MLP_SKIP=LinReg7 RIKFLOW_CNN_GEN_HIST=owntot RIKFLOW_CNN_GEN_HIST_DIAG=1 RIKFLOW_CNN_GEN_NOL=1 RIKFLOW_CNN_GEN_OUTINIT=random" ;;
+        # the own-noise generators on lambda = 0 (step3/stage1_g5): g3_nol / g3_diag_nol on LinReg1
+        g5_nol)     echo "$gen RIKFLOW_MLP_SKIP=LinReg1 RIKFLOW_CNN_GEN_HIST=owntot RIKFLOW_CNN_GEN_NOL=1 RIKFLOW_CNN_GEN_OUTINIT=random" ;;
+        g5_diag_nol) echo "$gen RIKFLOW_MLP_SKIP=LinReg1 RIKFLOW_CNN_GEN_HIST=owntot RIKFLOW_CNN_GEN_HIST_DIAG=1 RIKFLOW_CNN_GEN_NOL=1 RIKFLOW_CNN_GEN_OUTINIT=random" ;;
         cnn_rmse)   echo "RIKFLOW_CNN_LOSS=rmse" ;;
         cnn_crps)   echo "RIKFLOW_CNN_LOSS=crps" ;;
         cnn_rmse_nt) echo "RIKFLOW_CNN_LOSS=rmse RIKFLOW_CNN_INNOISE=fixed RIKFLOW_CNN_INNOISE_S1=heldout" ;;
@@ -127,17 +153,18 @@ recipe_env0() {
 recipe_env() {   # the recipe; a PREFIT recipe in the paired tree with paired early stopping (owntot: the epoch refresh)
     local e
     e=$(recipe_env0 "$1") || return 1
-    if [ "$SUB" = $PAIREDTREE ] && [[ "$PREFIT" == *" $1 "* ]]; then
+    if { [ "$SUB" = $PAIREDTREE ] || [ "$SUB" = $G5TREE ] || [ "$SUB" = $NCVTREE ]; } && [[ "$PREFIT" == *" $1 "* ]]; then
         e="$e RIKFLOW_CNN_VAL_PAIRED=1"
         [[ "$e" == *GEN_HIST=owntot* ]] && e="$e RIKFLOW_CNN_GEN_TOT_REFRESH=epoch"
     fi
     echo "$e"
 }
 CHAINS=" nt1_rmse nt7_rmse cnn_rmse_nt "
-WDR="nt1_crps nt7_crps nt1_es nt7_es nt1_esdn nt7_esdn nt1_rmse nt7_rmse rec1_crps rec7_crps rec1_rmse rec7_rmse g1 g2 g3_full g3_diag g4_full g4_diag g1_nol g4_nol g2_nol g3_nol g3_diag_nol g4_diag_nol cnn_rmse cnn_crps cnn_rmse_nt cnn_crps_nt"
+WDR="nt1_crps nt7_crps nt1_es nt7_es nt1_esdn nt7_esdn nt1_rmse nt7_rmse rec1_crps rec7_crps rec1_rmse rec7_rmse rec7_es rec1nt_crps rec1nt_es rec1nt_rmse g1 g2 g3_full g3_diag g4_full g4_diag g1_nol g4_nol g2_nol g3_nol g3_diag_nol g4_diag_nol cnn_rmse cnn_crps cnn_rmse_nt cnn_crps_nt"
 A1WD=0.3       # the chains of cnn_rmse_nt start from cnn_rmse at its search-chosen wd (arch_search.md), same seed
 # the recipes the rules read, rescored at their chosen wd (RESCORE_DEPLOY by recipe in rescore1; generators GEN_RESCORE)
-RESCORED="nt1_crps nt7_crps nt1_es nt7_es nt1_esdn nt7_esdn nt1_rmse nt7_rmse g1 g2 g3_full g3_diag g4_full g4_diag g1_nol g4_nol g2_nol g3_nol g3_diag_nol g4_diag_nol cnn_rmse cnn_crps cnn_rmse_nt cnn_crps_nt"
+RESCORED="nt1_crps nt7_crps nt1_es nt7_es nt1_esdn nt7_esdn nt1_rmse nt7_rmse rec7_crps rec7_es rec1nt_crps rec1nt_es g1 g2 g3_full g3_diag g4_full g4_diag g1_nol g4_nol g2_nol g3_nol g3_diag_nol g4_diag_nol cnn_rmse cnn_crps cnn_rmse_nt cnn_crps_nt"
+[ "$SUB" = $G5TREE ] && WDR="g5_nol g5_diag_nol" && RESCORED=$WDR
 
 # the stage's jobs, "<recipe> <wd> <seed> <round>": round 0 for a single fit; k for round k of a chain -- a whole chain runs
 # longer than an hour (Rik, 2026-11-27: "can you split the tasks into 1 hour jobs"), so grid / ext run round 1 and STAGE=round
@@ -157,6 +184,7 @@ jobs0() {
     case $STAGE in
         grid)
             for rc in $WDR; do for w in 0.3 1 3; do for s in 1 2 3; do echo "$rc $w $s $(rnd1 $rc)"; done; done; done
+            [ "$SUB" = $G5TREE ] && return 0
             for rc in tend80_rmse tend80_crps; do for w in 0 0.01 0.03 0.1 0.3 1; do for s in 1 2 3; do echo "$rc $w $s 0"; done; done; done
             for rc in cnn_rmse_wd0 cnn_crps_wd0; do for s in 1 2 3; do echo "$rc 0 $s 0"; done; done ;;
         ext)
@@ -189,7 +217,7 @@ chain_done() { local k=$(chain_last $1 $2 $3); [ $k -ge 1 ] && { [ $k -ge $NCAP 
 # the jobs not done, longest first by an estimate per recipe (minutes on one core at up to 200 000 updates, from the
 # architecture search and the energy-score check: generators 30, energy-score heads 25, the 1-80 TU fits 40, the no-wd fits
 # 35, the rest 15), packed first-fit into tasks of NPER fits at a time that end within about TMIN (50) minutes
-est_sort() { awk '{ e = $1 ~ /^g/ ? 30 : $1 ~ /^nt[17]_es/ ? 25 : $1 ~ /^tend80/ ? 40 : $1 ~ /_wd0$/ ? 35 : 15; print e, $0 }' | sort -s -k1,1nr; }
+est_sort() { awk '{ e = $1 ~ /^g/ ? 30 : $1 ~ /^(nt|rec)[17](nt)?_es/ ? 25 : $1 ~ /^tend80/ ? 40 : $1 ~ /_wd0$/ ? 35 : 15; print e, $0 }' | sort -s -k1,1nr; }
 pack() {
     awk -v P=$NPER -v L=$TMIN '{
         e = $1; $1 = ""; sub(/^ /, ""); best = 0
@@ -252,7 +280,9 @@ if [ "$STAGE" = prep ]; then
         julia --startup-file=no --project=. exp_square_HIT/tools/skip_heldout.jl $s 405 3280 > $OUT/logs/heldout_$s.log 2>&1 \
             && echo "${s}_s1 written" || { echo "skip_heldout $s FAILED"; exit 1; }
     done
-    if [ "$SUB" = $PAIREDTREE ]; then
+    if [ "$SUB" = $G5TREE ]; then
+        :                                # nothing to link: both recipes are fitted here
+    elif [ "$SUB" = $PAIREDTREE ]; then
         # every recipe outside PREFIT from the second pass (every wd, seed and chain round, extensions included), with
         # its logs (the chains' stop rule reads them); PREFIT is refitted here
         SO=exp_square_HIT/output/TO_LSTM/step3/stage1_own
@@ -315,7 +345,7 @@ if [ "$STAGE" = prep ]; then
     exit 0
 fi
 
-export OUT SUB ARCH NCAP CHAINS A1WD J PAIREDTREE PREFIT
+export OUT SUB ARCH NCAP CHAINS A1WD J PAIREDTREE G5TREE NCVTREE PREFIT
 export -f recipe_env0 recipe_env ischain converged chain_last chain_done
 run_job() {   # recipe wd seed round
     local rc=$1 w=$2 s=$3 r=$4 k mx=200000
@@ -405,7 +435,7 @@ rescore1() {   # recipe
         fi
         runs="$runs${runs:+,}$d"
     done
-    dep=$(case $rc in nt?_crps|cnn_crps_nt) echo head ;; nt?_es|nt?_esdn) echo headcorr ;; g*) echo gen ;; *) echo sfit ;; esac)
+    dep=$(case $rc in nt?_crps|cnn_crps_nt|rec*_crps) echo head ;; nt?_es|nt?_esdn|rec*_es) echo headcorr ;; g*) echo gen ;; *) echo sfit ;; esac)
     # a chain's rounds were run with a noise source, which the tool's setup checks (RESCORE itself reads each fit's own
     # injected Σ): the call carries the chain's round-1 source
     local extra=""
@@ -423,10 +453,13 @@ rescore1() {   # recipe
     fi && echo "rescored $rc (wd $w, $dep)" || echo "RESCORE FAILED $rc"
 }
 export -f rescore1
+# STAGE1_RESCORE_ONLY="<recipe> ..." (2026-12-17, review round): only these recipes, at their chosen wd, and no rules
+# (decisions.txt untouched): the validation scores of networks the rules do not read
+[ "$STAGE" = rescore ] && [ -n "${STAGE1_RESCORE_ONLY:-}" ] && LIST=$STAGE1_RESCORE_ONLY
 mkdir -p $OUT/rescore
 echo $LIST | tr ' ' '\n' | xargs -r -P $NPER -L 1 bash -c 'rescore1 $0'
-grep -h "^rescore\|^genrescore\|gate 1\|V10[67]\|ERROR" $OUT/logs/rescore_*.log | head -200
-if [ "$STAGE" = rescore ]; then
+for rc in $LIST; do cat $OUT/logs/rescore_$rc.log 2> /dev/null; done | grep -h "^rescore\|^genrescore\|gate 1\|V10[67]\|ERROR" | head -200
+if [ "$STAGE" = rescore ] && [ -z "${STAGE1_RESCORE_ONLY:-}" ]; then
     STAGE1_DIR=$SUB $J exp_square_HIT/tools/stage1_select.jl rules > $OUT/select_rules.log 2>&1 || echo "stage1_select.jl rules FAILED"
     grep -vE "^\s*(Precompiling|✓)" $OUT/select_rules.log
 fi

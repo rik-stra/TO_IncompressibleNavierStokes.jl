@@ -234,9 +234,14 @@ elseif XNOISE == "head"
     prov = "the head learned with the network (sds exp(bd), no correlation)"
     @printf("  learned sd / rms of the residual: %s\n", fmt(exp.(bd) ./ sqrt.(diag(S0))))
 elseif XNOISE == "headcorr"
-    bd = Float64.(vec(r.refit.ps.head.bd))
+    # an energy-score head (LOSS = es, card stage1_retrain.md, rec7_es): its sds are those of L L', L the learned lower factor
+    Lh = P["loss"] === :es ? Float64.(r.refit.ps.head.L) .* [i >= j for i in 1:NQ, j in 1:NQ] : nothing
+    bd = Lh === nothing ? Float64.(vec(r.refit.ps.head.bd)) : log.(sqrt.(diag(Lh * Lh')))
     LR = headof(S0)[2]
-    prov = "the learned sds with the correlation of the MVG refitted about zero"
+    prov = "the learned sds" * (Lh === nothing ? "" : " (of the energy-score head's L L')") *
+           " with the correlation of the MVG refitted about zero"
+    Lh === nothing || @printf("  the energy-score head's own correlation (L L') against the MVG's, max |diff| %.3f\n",
+                              maximum(abs, (Lh * Lh') ./ sqrt.(diag(Lh * Lh') * diag(Lh * Lh')') .- LR * LR'))
     @printf("  learned sd / rms of the residual: %s\n", fmt(exp.(bd) ./ sqrt.(diag(S0))))
 elseif XNOISE == "ar2n"
     f = fit_ar(Z, 2; nonneg = true)

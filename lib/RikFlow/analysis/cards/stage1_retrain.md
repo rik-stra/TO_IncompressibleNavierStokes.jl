@@ -618,6 +618,488 @@ locally (both phases, refusals) and `PLAN=1` on Snellius: 14 smokes, 70 long run
   (nt1_corr_ii), 29871809 (nt7_corr_i), 29871817 (nt7_corr_ii), 29871828 (G1), 29871838 (G2), 29871844 (G3_full),
   29871850 (G3_diag), 29871858 (G4_full), 29871864 (G4_diag), each followed by its five long runs (`afterok`); every id
   in `output/TO_LSTM/step3/stage2/jobs.txt`, logs `stage2/{smoke,long}_<name>_*.out`.
+- All 14 smokes passed. Long run `nt7_corr_ii` replica 1 (29871818) failed on its node after 1:48 without writing a log
+  (exit 1); its other replicas ran normally. Resubmitted after the others were mostly through (Rik: "resubmit that failed
+  run now"): 29872912 (`run_online.sh lstm 2 1`, `RIKFLOW_DEPLOY_SEED=2`, the same closure directory).
+- Long-run phase done 2026-11-30 (checked 14:31): all 14 closures have five replicas (70 long runs; 84 jobs completed,
+  the one node failure above rerun); every run reached 40 000 steps, no error in any log. 19 GiB on scratch
+  (`stage2_closures/`).
+- Long-run statistics computed on Snellius (Rik: "Compute on Snellius"): job 29873917 (gpu_a100, 30 min limit), output
+  `stage2/longrun_stats_<job>.out`: `analysis/longrun_stats.jl` (D pooled and per run, bias, spread-skill, CRPS_100,
+  e_100, stable runs) and `analysis/gate_census.jl` (guard share) on the 14 closures (`../TO_LSTM/step3/closures/stage1_<name>`).
+  The baselines' long runs are no longer on Snellius; their values are Table 6's.
+- Stripped copies for the laptop (Rik: "strip the snapshots on snellius and then copy over the data to the laptop"):
+  `strip_fields.jl` rewrites a file in place (the velocity snapshots would be gone), so job 29874066 copies the 70
+  replicas to `/scratch-shared/<user>/stage2_stripped/stage1_<name>/` and strips the copies (bit-for-bit check of every
+  kept field); the originals with snapshots stay on scratch until its purge. Output `stage2/strip_<job>.out`.
+- **Long-run statistics** (job 29873917, 3.4 min; `stage2/longrun_stats_<job>.out`; every closure 5 of 5 runs stable):
+  summed KS D pooled (single-run range), mean bias b (%), spread-skill ratio, long-run CRPS, guard share of the steps:
+  nt1_main 0.35 (0.23-0.56), -2.3, 1.16, 0.379, 0.00 %; nt7_main 0.43 (0.33-0.68), -4.0, 1.16, 0.376, 0.06 %; G4_diag
+  0.43 (0.40-0.50), -3.6, 1.09, 0.357, 0.14 %; G1 0.44 (0.34-0.67), -4.5, 1.22, 0.400, 0.52 %; G3_full 0.48
+  (0.35-0.67), -2.6, 1.02, 0.387, 0.00 %; nt1_corr_ii 0.56 (0.39-0.80), -4.5, 1.29, 0.399, 0.74 %; nt1_corr_i 0.57
+  (0.47-0.68), -3.0, 1.27, 0.431, 0.51 %; nt7_corr_ii 0.58 (0.42-0.72), -6.4, 1.26, 0.377, 0.38 %; G3_diag 0.70
+  (0.58-0.87), -6.2, 1.27, 0.397, 0.31 %; G2 0.78 (0.67-0.93), -6.0, 1.26, 0.444, 0.21 %; G4_full 0.99 (0.92-1.10), -8.6,
+  1.24, 0.446, 0.18 %; n2 1.00 (0.77-1.28), -9.8, 1.47, 0.447, 2.28 %; nt7_corr_i 1.53 (1.37-1.74), -13.5, 1.23, 0.620,
+  3.38 %; **a1 2.78 (2.65-2.89), -20.9, 1.36, 1.348, 22.4 %** (the old CNN mean model: 0.98, -8.8, guard 0.50 %).
+  References (Table 6): lambda = 0 0.84 (0.59-1.01), lambda = 1 0.65, LinReg1_nt 0.76, the old nonlinear term 0.29-0.37,
+  the old generator on lambda = 0 0.48.
+- Stripping done (29874066, 6.5 min): 70 copies stripped and verified, 19.8 GB freed, 387 MB left. Copied to the laptop:
+  `step3/closures/stage1_<name>/data_online_tsim100.0_replica<r>.jld2` (no velocity snapshots, 386 MB); stage-2 job
+  logs, `jobs.txt`, the statistics and strip outputs in `step3/stage2_snellius/`. The originals with snapshots stay on
+  scratch (`stage2_closures/`) until its purge.
+- Snapshots kept for energy spectra (2026-12-04, Rik: "Yes, strip them"): the originals of `stage1_{nt1_main,
+  nt7_main, G1, G3_full, G4_diag, rec7_crps}` (five long runs with velocity snapshots each, 8.1 GiB) copied from scratch
+  into the cluster's home tree at `step3/closures/stage1_<name>/` (byte-compared; the old links to scratch renamed
+  `stage1_<name>.scratchlink`). To make room, the long runs of the older network closures in the home tree (139 files:
+  the step-3 `CNN_*_nowd`, the step-4/5 closures, the k1a variants, `k1_head_pl`, the M4-era StochLSTM runs, the R2
+  control) were stripped of their snapshots with `strip_fields.jl` (QoI series kept). One job, 5 min: 139 stripped
+  (38.9 GB freed), the six copied byte-equal. The stripped runs are also on the laptop (sha256 equal).
+- **The CNN mean model trained with the CRPS on the recorded history, coupled too** (Rik, 2026-11-30: "i think we need an
+  coupled run of the crps clean trained CNN as well"; a1's CRPS twin, which the loss rule did not pick): `cnn_crps` wd 0.3
+  seed 2 (its rescored best), deployed as a1 is, MVG (the run plan's "alternative CRPS + MVG"), closure
+  `closures/stage1_a1_crps` (moved to scratch, symlinked, by the export job). Jobs: export 29876316, smoke 29876319
+  (`afterok`), long runs 29876320-29876325 (`afterok` on the smoke); in `stage2/jobs.txt`.
+  Done: export translation check 9.6e-05 (Float32); smoke PASS; five runs of 40 000 steps (11.0-11.3 min). Statistics
+  (job 29879639): **D 1.28 (1.16-1.44), b -10.8 %, spread-skill 1.45, long-run CRPS 0.518, guard 1.48 %**, 5 of 5 stable
+  (a1, RMSE: 2.78, -20.9 %, 22.4 %; n2: 1.00, -9.8 %, 2.28 %). Stripped runs and the closure on the laptop
+  (`closures/stage1_a1_crps/`), logs in `stage2_snellius/`.
+- **Display names** (Rik, 2026-11-30: "display names now"): `nt*_corr_i` -> `nt*_corr_full`, `nt*_corr_ii` ->
+  `nt*_corr_diag`; the suffix names the history noise in training (full: correlated draws; diag: the sds only), as for
+  `G3/G4_full` / `_diag`; "corr" marks the full head deployed with correlated noise (main: diagonal head, independent
+  draws). Same axis online on LinReg7 in both families: correlated training history much worse (nonlinear term D 1.53
+  against 0.58, generator 0.99 against 0.43); on LinReg1_nt neutral (0.57 / 0.56) or better for the generator (0.48 /
+  0.70). The artefacts (decisions.txt, `closures/stage1_nt*_corr_i/ii`, logs) keep the old names until the hindcasts
+  are done.
+- **Refitted against learned correlation in the deployed noise of the `_corr` closures** (Rik, 2026-11-30: "we might
+  need to verify if this is indeed a good idea or that we better keep the learned ones"). They deploy the learned sds
+  with the correlation of `S_noisy` (the refitted network's 1-10 TU residual under the history noise it trained with);
+  the energy-score head learned its own full L L'. From the export logs (`stage1_paired_snellius/logs/export_*.log`),
+  max |learned correlation - refitted correlation| over all pairs: nt1_corr_full 0.023, nt1_corr_diag 0.032,
+  nt7_corr_full 0.010, nt7_corr_diag 0.010, against correlations up to 0.83-0.91; learned sd / residual sd 0.95-1.00.
+  The two choices deploy nearly the same Σ, so the choice cannot explain nt7_corr_full's long runs (D 1.53); no online
+  test needed.
+- **The nonlinear term on the recorded history, coupled** (Rik, 2026-11-30: "I also miss the clean trained nonlinear
+  terms"; "train and deploy rec7_crps and rec7_es"; rec1_* not, their networks never left the LinReg1 start). New
+  recipe `rec7_es`: as `rec7_crps` with `LOSS=es` (full head, no history noise), in WDR and PREFIT of the paired tree;
+  `rec7_crps` and `rec7_es` rescored (deploy `head` / `headcorr`) and their seeds printed by `stage1_select.jl`
+  (decisions.txt unchanged: the rules do not cover them); export `head` (learned sds, independent draws) / `headcorr`
+  (learned sds with the correlation of the MVG refit; `cnn_closure_export.jl` now reads an energy-score head's sds from
+  L L'). `run_stage1.sh` 086361d0, `stage1_select.jl` 08bee81a, `cnn_closure_export.jl` 39a1377f (LF, synced,
+  uncommitted). Grid of `rec7_es` (wd {0.3, 1, 3} x 3 seeds): job 29881907 (array 1), output
+  `stage1_paired/grid_rec7es_<job>_1.out`; the task reruns the wd choice.
+- The same pair on the noise-trained lambda = 0 model (Rik, 2026-11-30: "also do this for the noise trained linreg1"):
+  `rec1nt_crps`, `rec1nt_es` (as `rec7_crps` / `rec7_es` with SKIP and the head's start LinReg1_nt), in WDR, PREFIT and
+  RESCORED, rescored with `head` / `headcorr`. `run_stage1.sh` f059ce46, `stage1_select.jl` 53355114 (LF, synced).
+  Grid (18 fits): job 29882029 (array 1, `STAGE1_ONLY` = its 18 fits, so it cannot pack rec7_es's; 29881907 runs the
+  script version stored at its submission, without rec1nt), output `stage1_paired/grid_rec1nt_<job>_1.out`; whichever
+  of the two finishes last runs the wd choice over the whole tree.
+- Grids done 2026-11-30 16:09-16:23 (rec7_es 14 min, rec1nt 10 min), 27 fits, none failed; the wd choice reran at
+  16:23. `rec7_crps` 0.3 (as before); `rec7_es`: 0.3 0.7538, 1 0.7938, 3 0.9911, best updates 35-38 k at 0.3: at the edge,
+  `extend.txt` = `rec7_es 0.1`; `rec1nt_crps` 1 (0.3 2.8100, 1 2.7274, 3 2.8764; 33-54 k updates at wd 1) and `rec1nt_es`
+  1 (1.3532, 1.3263, 1.3943; 33-41 k): both train on LinReg1_nt, unlike rec1_* on LinReg1 (best update 0).
+- `rec7_es` not extended (Rik, 2026-11-30: "Yes, skip and rescore"; rec7_crps's own wd-0.1 fits lost by 19 %): added
+  to the paired tree's NOEXT default (`run_stage1.sh` 67bb9c33, synced); `extend.txt` kept as `extend_rec.txt`. Jobs:
+  wd choice 29884692 (a grid task with nothing to fit), then rescore + rules 29884693 (`afterok`), outputs
+  `stage1_paired/wdrec_<job>_1.out`, `rescore_<job>.out`.
+- The wd choice done (`chosen_wd.txt` 33 recipes, `extend.txt` empty). The four rec closures chained behind the queued
+  rescore (Rik, 2026-11-30: "we could just chain the export and long runs now"), by `stage2/rec_chain.sh` (on Snellius,
+  in the output tree): per recipe an export (`afterok` on the rescore; the seed is the one the rescore's seed rule prints
+  in `select_rules.log`; `rec*_crps` exported `head`, `rec*_es` `headcorr`, `skip=LinReg7` / `LinReg1_nt`; the closure
+  `closures/stage1_<recipe>` moved to scratch and symlinked), a smoke (`afterok` on the export) and five long runs
+  (`afterok` on the smoke; `RIKFLOW_DEPLOY_SEED` read off the exported file). Jobs: rec7_crps export 29886697, smoke
+  29886698, long 29886699-29886704; rec7_es 29886705, 29886707, 29886708-29886713; rec1nt_crps 29886714, 29886715,
+  29886717-29886721; rec1nt_es 29886723, 29886724, 29886725-29886732; all in `stage2/jobs.txt`.
+- **Full hindcasts submitted** (Rik, 2026-11-30: "I think we need hindcasts for all"; "also submit the hindcast runs we
+  settled on"; "dont submit the 4 rec hindcasts yet"): `run_stage2.sh STAGE2_PHASE=hindcast` for the 14 of
+  decisions.txt, each an array of 10 tasks: a1 29886801, n2 29886810, nt1_main 29886811, nt7_main 29886816, nt1_corr_full
+  29886817, nt1_corr_diag 29886818, nt7_corr_full 29886825, nt7_corr_diag 29886826, G1 29886827, G2 29886828, G3_full
+  29886829, G3_diag 29886830, G4_full 29886831, G4_diag 29886833; a1_crps 29886842 (`run_d6_packed.sh` directly, seed 2).
+  Outputs `output/D6_stage1_<name>/` (home), logs `stage2/d6_<name>_<job>_<task>.out`. The rec hindcasts are held;
+  `stage2/rec_d6.sh` (on Snellius, not run) would chain them after their long runs.
+- All done by 2026-12-01 (179 jobs completed, none failed). Rescore 29884693: 28 recipes, decisions.txt unchanged (md5
+  2973e52c); the rec seeds by the seed rule: `rec7_crps` wd 0.3 seed 3, `rec7_es` 0.3 seed 2, `rec1nt_crps` 1 seed 1,
+  `rec1nt_es` 1 seed 1 (the stage-1 validation preview had seed 1 for all four). Their exports pass the translation check
+  (Float64, on the skip); `rec7_es`'s learned correlation differs from the MVG's by up to 0.082, `rec1nt_es`'s by 0.015;
+  smokes PASS; 5 of 5 long runs each reached 40 000 steps. Hindcasts: 900 of 900 members for each of the 15 closures
+  (`output/D6_stage1_<name>/`, ~2.6 GB on home).
+- **Hindcasts scored** (2026-12-01, laptop: the 15 copied to `exp_square_HIT/output/D6_stage1_<name>/`, `score_d6.jl
+  --compare <closure> analysis/output/D6_LinReg1`; logs and the table in the session scratchpad `hindcast_scores/`; no
+  diverged member in any closure). CRPS_0.5 | Delta vs lambda = 0 (%) [90 % CI] | calibrated cells | e_0.5 | CRPS_3:
+  a1 0.335 | +51.8 [+43.0, +61.6] | 9 | 0.629 | 0.941; a1_crps 0.262 | +18.6 [+11.7, +26.1] | 19 | 0.524 | 0.486; n2
+  0.268 | +21.3 [+12.1, +31.8] | 9 | 0.524 | 0.437; nt1_main 0.236 | +7.0 [+2.3, +11.9] | 14 | 0.454 | 0.380;
+  nt1_corr_full 0.240 | +8.8 [+3.9, +13.5] | 7 | 0.465 | 0.415; nt1_corr_diag 0.239 | +8.4 [+2.6, +14.2] | 8 | 0.461 |
+  0.402; nt7_main 0.232 | +5.2 [-0.5, +10.5] | 12 | 0.442 | 0.392; nt7_corr_full 0.270 | +22.4 [+14.7, +30.9] | 6 |
+  0.538 | 0.582; nt7_corr_diag 0.239 | +8.3 [+3.6, +13.0] | 10 | 0.463 | 0.386; G1 0.249 | +12.8 [+5.2, +20.8] | 12 |
+  0.490 | 0.397; G2 0.262 | +18.7 [+9.9, +28.6] | 8 | 0.536 | 0.454; G3_full 0.249 | +12.9 [+7.9, +17.9] | 6 | 0.472 |
+  0.418; G3_diag 0.260 | +17.7 [+9.5, +26.5] | 8 | 0.497 | 0.428; G4_full 0.265 | +20.2 [+12.7, +27.2] | 10 | 0.501 |
+  0.465; G4_diag 0.245 | +10.9 [+1.9, +20.0] | 7 | 0.476 | 0.361. lambda = 0: 0.221, 28 cells, e_0.5 0.455, CRPS_3 0.390.
+  In the trade-off plane (CRPS_0.5 against D) beyond the ridge front: nt1_main, nt7_main, G4_diag, G1, G3_full,
+  nt1_corr_full, nt1_corr_diag, nt7_corr_diag; behind: G3_diag, G2, G4_full, n2, a1_crps, nt7_corr_full, a1.
+- **Long runs of the nonlinear term on the recorded history** (job 29929079, 3.4 min; 5 of 5 stable each): D (range) |
+  b (%) | spread-skill | long-run CRPS | guard (%): rec7_crps 1.62 (1.47-1.95) | -17.3 | 1.27 | 0.644 | 8.87; rec7_es
+  2.39 (2.24-2.54) | -20.1 | 1.44 | 0.970 | 15.89; rec1nt_crps 0.90 (0.77-1.13) | -7.3 | 1.33 | 0.431 | 0.31; rec1nt_es
+  0.95 (0.79-1.10) | -7.6 | 1.24 | 0.398 | 0.01. Against their noise-trained twins (nt7_main 0.43, nt7_corr_full 1.53,
+  nt1_main 0.35, nt1_corr_full 0.57): training with the closure's own noise is what makes the nonlinear term work
+  online; on the recorded history both LinReg7 versions collapse toward a1's behaviour (guard 9-16 %), the LinReg1_nt
+  ones land near lambda = 0 (0.84) / LinReg1_nt (0.76). Stripped runs (5.66 GB freed on the copies), closures and logs
+  on the laptop (`closures/stage1_rec*`, `stage2_snellius/`).
+  What rec7_crps's long runs do (2026-12-03, for Fig. res-s4-longrun's third column; scratch scripts drift_check.jl and
+  episodes.jl, five runs pooled, against nt7_main): no drift, the mean over 10 TU blocks is -9 to -12 % in the first
+  block and -8 to -26 % after, without a trend; the bias is repeated collapses, not a shifted bulk. Above the
+  reference's 5th percentile its mean equals the reference's (0.99-1.02 per QoI); 14-23 % of the time is below half the
+  reference mean (reference 0-1.4 %; nt7_main 1.0-4.7 %), in 19-30 episodes per run and QoI (an entry below the
+  reference's 1st percentile, episodes split by >= 0.5 TU above it; nt7_main 3-20, shallower). The whole spectrum drops
+  together (of the steps with Z[16,32] below its reference p1, 88 % have Z[0,6] below its p5), deepest in the small
+  scales (lowest 1 TU mean 0.10-0.17 of the reference mean at [16,32], 0.23-0.30 at [0,6]; reference 0.62-0.76), and
+  recovers each time, overshooting the reference's range (pooled sd 1.6-2.0 x the reference's).
+- Hindcast of `rec1nt_crps` only (Rik, 2026-12-01: "yes, submit the rec1nt_crps hindcast"; the other three rec
+  hindcasts not run): to see what own-noise training costs or gains at short leads, paired against nt1_main (same frozen
+  model, loss and head; only the training history noise differs; both stable online). Job 29930335 (array 1-10, seed 1),
+  output `output/D6_stage1_rec1nt_crps/`; then `score_d6.jl --compare` against D6_LinReg1 and against D6_stage1_nt1_main.
+  Result (own members, the clean release's scores/hindcast.jl; 0 diverged): CRPS_0.5 0.225, +2.0 [-3.5, +7.4] % against
+  lambda = 0; 26 calibrated cells; e_0.5 0.456; CRPS_3 0.405. Paired against nt1_main: CRPS_0.5 -4.7 [-9.2, -0.3] %,
+  calibrated cells +12 [+3, +18], CRPS_3 +6.5 [+2.7, +10.1] %. Trained on the recorded history the term is better at
+  short leads and calibration but worse at 3 TU and in the long runs (D 0.90 against 0.35): own-noise training trades
+  short-lead skill for the coupled behaviour. Row "noise-trained + CNN term" (no own-noise mark) in tab: summary.
+- Hindcast of `rec7_crps` (Rik, 2026-12-07, via the Sec. 7 reading session: "do ask the main session to run the hindcast
+  of the regularized mean model with clean history training", then here "Yes, rec7_crps only"; for a Table 6 row):
+  job 30323248 (array 1-10, `run_d6_packed.sh`, D6_MODEL `closures/stage1_rec7_crps/StochLSTM_seed3.jld2`, the closure
+  in home since 2026-12-04), output `output/D6_stage1_rec7_crps/`, logs `stage2/d6_rec7_crps_<job>_<task>.out`, line
+  in `stage2/jobs.txt`. All 10 tasks completed (30-40 min each), 900 members, 0 diverged; copied to the laptop.
+  Scored on own members with the clean release's `scores/hindcast.jl` as of 9ee060cd (the version that scored Table 6;
+  it reproduces nt7_main's row exactly): CRPS_0.5 0.24484, Delta vs lambda = 0 +10.9 % [+4.1, +17.9], calibrated 22 of
+  36 (lambda = 0: 28), e_0.5 0.49605, CRPS_3 0.54830, b_0.5 -5.1 %, b_2.5 -17.4 %. Against nt7_main: CRPS_0.5 +5.4 %
+  [-0.9, +12.1], CRPS_3 +0.156 and e_0.5 +0.054 (both resolved worse), calibrated +11 [+3, +19]. Sec. 3.5's front rule:
+  its CRPS_0.5 lies between lambda = 1e-2 (LinReg2, 0.23317, pooled D 0.71193) and 0.1 (LinReg11, 0.24646, 0.69405);
+  the front D there, 0.69623, is below its whole single-run range (pooled 1.62181, runs 1.47309-1.94973): clearly
+  behind, and LinReg2 alone beats it on both axes. Sent to the read-through session for Table 6.
+- **The other seeds of the own-noise generators, coupled** (Rik, 2026-12-01: "Do you think we will learn more from
+  running also the other seeds coupled?", then "Yes, set it up", "Yes, submit"): is the full / diag inconsistency
+  (G3_full D 0.48 vs G3_diag 0.70; G4_full 0.99 vs G4_diag 0.43; the D ranges of the five runs do not overlap, so the
+  differences are between networks) seed variance or the recipe? Offline the three seeds of each recipe are within
+  0.8-3.7 % of each other (select_rules.log: g4_nol 0.987-1.024, g3_nol 1.838-1.873, g3_diag_nol 1.956-1.974,
+  g4_diag_nol 0.982-0.990). The two seeds not deployed, at the recipe's chosen wd (so wd stays a confound between
+  G3_full wd 3 and G3_diag wd 1): G3_full_s2/_s3, G3_diag_s1/_s2, G4_full_s1/_s3, G4_diag_s2/_s3. Chain script
+  `step3/stage2/seeds_chain.sh` (as rec_chain.sh): per network an export (closure moved to scratch and linked), a smoke
+  and five long runs; jobs 29937725-29937811 (stage2/jobs.txt). Long runs only; hindcasts only if they show something.
+  All 8 exports pass the translation check (max |deployed - Lux| / target sd <= 1.9e-6), all 8 smokes pass. First
+  long-run statistics (job 29938521, `stage2_snellius/longrun_stats_seeds1_29938521.out`; 5 of 5 stable each), D
+  (range) | b (%) | SS | guard (%): G3_full s1 (deployed) 0.48 (0.35-0.67) | -2.6 | 1.02 | 0; s2 0.65 (0.56-0.80) |
+  -4.1 | 1.14 | 0; s3 0.53 (0.54-0.58) | -4.1 | 1.12 | 0. G3_diag s3 (deployed) 0.70 (0.58-0.87) | -6.2 | 1.27 |
+  0.31; s1 0.61 (0.43-0.77) | -5.2 | 1.20 | 0.28. On LinReg° the D gap between full and diag (0.48 vs 0.70) is within
+  the seed spread (full 0.48-0.65, diag 0.61-0.70 so far), while b, SS and the guard separate them in every seed (full
+  never fires the guard). The other five (job 29939829, `stage2_snellius/longrun_stats_seeds2_29939829.out`; 5 of 5
+  stable each): G3_diag s2 0.48 (0.46-0.62) | -0.2 | 1.30 | 0.07; G4_full s2 (deployed) 0.99 (0.92-1.10) | -8.6 | 1.24 |
+  0.18; s1 1.25 (1.10-1.39) | -9.7 | 1.23 | 0.35; s3 2.89 (2.72-3.02) | -31.7 | 0.60 | 5.70; G4_diag s1 (deployed) 0.43
+  (0.40-0.50) | -3.6 | 1.09 | 0.14; s2 2.25 (1.96-2.72) | -24.4 | 0.83 | 5.13; s3 0.42 (0.28-0.62) | -3.5 | 1.18 | 0.
+  **Verdict:** the full / diag inconsistency is seed variance. On LinReg° every seed of both recipes is good (D
+  0.48-0.70, b -0.2 to -6.2 %); only the guard separates them (full 0 in all three seeds, diag 0.07-0.31 %). On
+  lambda = 1 the seed decides: one seed of each recipe collapses (D 2.25 / 2.89, b -24 / -32 %, SS < 1, guard ~5 %,
+  like the CNN mean model on the RMSE); diag has two good seeds (0.42, 0.43), full none below 0.99. Offline the seeds
+  were within 0.8-3.7 % of each other, and neither the own-noise loss nor the stage-1 coupling diagnostic ranks the
+  collapsed seeds (g4_nol s3: worst loss and highest coupling 0.256; g4_diag_nol s2: middle loss, lowest coupling
+  0.120). Generators on LinReg° are robust to the seed, on lambda = 1 they are not.
+- **Tie-back to Sec. 5** (2026-12-03, for the read-through session; Rik: "tied back to the 3 points ... appendix
+  plots", "Lag one only"; `analysis/tieback_figs.jl`, laptop data only). (a) dQ ACF in the long runs (five runs, gate
+  firings + h masked, first 100 steps skipped), lag one per QoI Z/E[0,6], [7,15], [16,32]: record +0.96 +0.74 +0.98
+  +0.99 +1.00 +1.00; lambda = 0 +0.91 +0.57 +0.96 +0.98 +0.99 +0.98 (run 4's alternating burst: E[0,6] -0.20, the
+  other four +0.76); G1 +0.94 +0.76 +0.99 +0.99 +1.00 +1.00; lambda = 1 +0.43 +0.40 +0.09 +0.09 +0.98 +0.94; lambda =
+  1 + AR(2) +0.93 +0.73 +0.95 +0.98 +1.00 +0.99; LinReg1_nt +0.92 +0.50 +0.96 +0.98 +1.00 +0.99; nt1_main +0.93 +0.35
+  +0.95 +0.97 +1.00 +0.99. No closure has a negative lag one of dQ. (b) The generators' spread against the level (the
+  deployed fits' pred.jld2, paired tree; 10-100 TU of the recorded history; tenths of q*/q_ref with 1-10 TU edges;
+  over the frozen model's residual sd on 1-10 TU), highest / lowest tenth: G3_full 1.00 in every QoI (flat); G1 1.01
+  (band 1), 1.43-1.57 (bands 2-3); G2 0.94-1.09 (bands 1-2), 1.41-1.71 (band 3); G4_diag 1.14-1.83; against the
+  frozen residual 1.41-3.93, the power law 1.40-3.77 and the error of the samples' mean 1.40-3.50. On lambda = 1 the
+  generator's mean takes most of LinReg7's residual in band 2 (error of the mean 0.06-0.24 of the constant, samples'
+  sd 0.10-0.11 for G2: too wide at low levels, too narrow at high). Redrawn the same day as the spread-skill ratio per
+  tenth (samples' sd / rms error of their mean; Rik: a view without the power law, "Yes, redraw"; the first version is
+  `tieback_figs.jl scale_levels`), lowest -> highest tenth per QoI: G1 1.07 0.99 1.18 1.12 1.39 1.41 -> 0.72 0.72 0.52
+  0.52 0.59 0.59; G3_full 1.25 1.12 2.02 2.05 1.66 1.76 -> 0.81 0.78 0.72 0.82 0.53 0.60; G2 1.03 1.02 1.19 2.04 1.41
+  1.21 -> 0.75 0.75 0.42 0.58 0.70 0.60; G4_diag 0.99 1.03 1.65 1.29 1.27 1.37 -> 0.75 0.82 0.81 0.74 0.73 0.64. With
+  constant noise (the frozen model's deployed MVG sd / its mean's rms error): LinReg1 1.19 1.10 2.37 2.25 2.19 2.24 ->
+  0.79 0.78 0.60 0.61 0.61 0.62; LinReg1_nt 1.36 1.20 2.55 2.65 2.21 2.29 -> 0.87 0.83 0.85 1.01 0.68 0.74; LinReg7
+  1.39 1.14 1.77 1.54 1.70 1.85 -> 0.69 0.78 0.70 0.67 0.67 0.69. Every generator falls with the level as constant
+  noise does: too wide at low levels, too narrow at high.
+  Third version, the same day (Rik: "You could do this on online runs by taking history from them and then sampling
+  different noise", "Add both in the same plot, also offline just plot the sread and not the ratio"): the samples' sd
+  per tenth, each line over its value at q*/q_ref = 1, offline and ONLINE (`exp_square_HIT/tools/gen_online_spread.jl`:
+  the exported generator on its five long runs, every 10th step after 100, history rebuilt as q*^m = q^{m+1} - dQ^m,
+  32 draws; check: the runs' dQ standardised by the samples has rms 1.02-1.06, mean within 0.03, all four). Growth
+  highest / lowest tenth, offline | online | target (the baseline's residual): G1 1.01-1.57 | 1.01-1.70 | 1.41-3.93;
+  G3_full 1.00 | 1.00 | as G1's; G2 0.94-1.71 | 0.92-1.84 | 1.46-2.64; G4_diag 1.14-1.83 | 1.20-2.08 | as G2's. Online
+  equals offline within 0.25 (larger, never smaller): the conclusion holds on the closures' own runs.
+- **dQ ACF split in two** (2026-12-04, Rik: "Yes, without AR(1)"; `tieback_figs.jl acf`): linear closures
+  (figs/tieback_dq_acf.pdf) and networks (figs/tieback_dq_acf_net.pdf). Lag one per QoI Z/E[0,6] Z/E[7,15] Z/E[16,32]:
+  record +0.96 +0.74 +0.98 +0.99 +1.00 +1.00; lambda = 0 +0.91 +0.57 +0.96 +0.98 +0.99 +0.98; lambda = 1 +0.43 +0.40
+  +0.09 +0.09 +0.98 +0.94; lambda = 1 + AR(2) +0.93 +0.73 +0.95 +0.98 +1.00 +0.99; LinReg^E +0.96 +0.41 +0.98 +0.99
+  +1.00 +1.00; LinReg^E + AR(2) +0.96 +0.72 +0.98 +0.99 +1.00 +1.00; LinReg1_nt +0.92 +0.50 +0.96 +0.98 +1.00 +0.99;
+  nt1_main +0.93 +0.35 +0.95 +0.97 +1.00 +0.99; nt7_main +0.93 +0.47 +0.96 +0.98 +1.00 +0.99; G1 +0.94 +0.76 +0.99 +0.99
+  +1.00 +1.00; G3_full +0.92 +0.53 +0.97 +0.99 +1.00 +1.00.
+- **Fig. net-fitrows regenerated** (2026-12-03, `analysis/fitrows_fig.jl`, the fetched cnn_rmse_wd0 / cnn_crps_wd0,
+  three-layer network): best update 2000 (RMSE) / 2500-2800 (CRPS); validation there 1.205-1.239 / 0.762-0.779 against
+  least squares 1.099 / 0.617, at 100k 2.49-2.60 / 1.91-2.22; fit rows below least squares from 1200-1600 updates, at
+  100k 0.024-0.038 against 0.2370.
+  With the chosen weight decay added (2026-12-07, Rik: "[add lines for training with weight decay and early stopping?]",
+  "Yes, send it"): the search fits `cnn_rmse/wd0.3_s{1,2,3}`, `cnn_crps/wd0.3_s{1,2,3}` (same fit rows, `ls_sse`
+  checked), each stopped by the rule (learning rate at its floor, 8000 updates without improvement) after 39.4-49.3k
+  updates, best at 31.4-41.3k. Validation: falls to the end, minimum to last +0.1 to +0.7 %; minimum 1.106-1.112 (RMSE)
+  / 0.620-0.623 (CRPS), 0.6-1.2 % above least squares. Fit rows: at least squares' level, lowest 0.2345-0.2378 (RMSE) /
+  0.2323-0.2379 (CRPS) against 0.2370, i.e. 0.980-1.004 of it: three of six fits end up to 2 % below it.
+- **Table net-loss rebuilt on the search fits** (2026-12-07, Rik: "the networks fitted on 1-8.2 / validation score and
+  RMSE / for both table and fig", "Yes, drop them"; `analysis/netloss_table.jl`): each network at its best validation
+  iterate (`pred1`), seed means; LinReg refitted on the fit rows (the pipeline reproduces the deployed LinReg1 / LinReg7
+  to 1e-11 on their own rows 405-3999). Loss units (the run's own target sd; 1-80 / 1-10 TU sd ratio 0.98-1.05). Fit
+  RMSE | val RMSE | val CRPS (Gaussian, sd: the head for CRPS-trained nets, else the fit-row residual sd).
+  1-8.2 / 8.2-10 TU: LinReg lambda = 0 1.130 | 1.099 | 0.617; lambda = 1 3.012 | 2.947 | 1.658; CNN RMSE wd 0.3 1.140 |
+  1.109 | 0.623; CNN CRPS wd 0.3 1.140 | 1.108 | 0.622; wd 0 best iterate: RMSE 1.157 | 1.218 | 0.685, CRPS 1.139 |
+  1.342 | 0.772; wd 0 at 100k (from `last`; the other validation score not stored): RMSE 0.534 | 2.537 | --, CRPS 0.475
+  | -- | 2.062. 1-64 / 64-80 TU: LinReg lambda = 0 1.143 | 1.205 | 0.666; lambda = 1 1.831 | 1.926 | 1.069; CNN RMSE wd
+  0.1 1.151 | 1.218 | 0.673; CNN CRPS wd 0.03 1.144 | 1.219 | 0.673. No seed passes least squares on validation in
+  either block (within 0.7-1.3 %); on the fit rows all 1-10 TU seeds are above it, one 1-80 TU seed 0.1 % below.
+  Recomputed from `pred1`, the stored validation losses reproduce to 1e-3 (Float32 training).
+- **Fig. net-fitrows, left panel in the training loss** (2026-12-07, Rik: "crps training loss for the crps trained models
+  and rmse training loss for the rmse trained models", "Yes, rerun them; check if you can do this on the desktop"): the
+  twelve 1-10 TU fits rerun on the desktop (build `fitrows_build`, laptop code, `run_fitrows.sh`, 12 in parallel on CPU,
+  5-12 min) with the new `RIKFLOW_CNN_FITLOG = 1` (`cnn_mean_fit.jl`: `hist.fit_loss`, the loss on all fit rows, and
+  `hist.fit_rms` per QoI, at every validation; no random numbers, outside the gradient). Output
+  `step3/fitrows_rerun/<recipe>/wd<w>_s<s>` (desktop shared output; laptop `step3/fitrows_rerun_desktop`, with logs).
+  They reproduce the Snellius fits: hist.val and hist.fit within 3e-6 relative over every curve, the same best update,
+  stop and update count; the summed fit-row rms at the best iterate equals Table net-loss's fit column. Training loss
+  at the best iterate over least squares on the same rows (RMSE 1.1296, CRPS 0.6293 with its fit-row residual sd): wd
+  0.3 RMSE 1.007-1.011, CRPS 1.004-1.009 (lowest 1.000-1.010); wd 0 at its best 1.017-1.031 / 1.057-1.081, at 100k
+  0.45-0.48 / 0.37-0.39 of it.
+- **App. C tables** (2026-12-03, the appendix session; Rik: "Apply all five"). (a) Table skip-offline from the exported
+  closures (coupled seeds), `exp_square_HIT/tools/term_owndraws.jl` (new; three paths of each closure's own draws,
+  common random numbers, 10-100 TU; per QoI Z/E per band, over LinReg1's recorded-history rms): recorded | noisy |
+  fitted noise. LinReg1_nt 1.1/1.1 2.0/2.1 1.1/1.2 | 1.2/1.2 2.6/3.2 1.1/1.3 | 1.2/1.1 2.5/3.1 1.1/1.3 and LinReg7
+  1.9/1.1 7.7/11.8 2.0/2.8 | 2.0/1.2 8.9/13.4 2.2/3.0 | 1.8/1.1 7.7/11.1 1.9/2.8 (the check: Table own-draws within
+  0.1, path noise); nt1_main 1.1/1.1 1.8/2.2 1.0/1.2 | 1.2/1.1 2.2/3.1 1.1/1.3 | 1.2/1.1 2.1/3.0 1.0/1.2; rec1nt_crps
+  1.0/1.0 1.1/1.1 1.0/1.0 | 1.2/1.2 3.4/2.6 1.3/1.9 | 0.9/0.9 1.0/1.0 0.9/0.9; nt7_main 1.1/1.1 1.9/2.6 1.1/1.3 |
+  1.3/1.1 2.3/3.5 1.1/1.4 | 1.2/1.1 2.2/3.1 1.0/1.3; rec7_crps 1.0/1.0 1.1/1.1 1.0/1.0 | 1.3/1.2 3.9/2.8 1.4/2.3 |
+  0.9/0.9 0.9/1.0 0.9/0.9. Trained on the recorded history the term reaches lambda = 0's error there but meets 3-4x
+  its noise in the middle band on its own draws (as LinReg1: 2.6/2.5 against 1.0); trained with its own noise the
+  error on the noisy history matches the fitted noise. (b) Table nc-val from the paired tree's rescores (seed means at
+  the chosen wd, 8.2-10 TU, under own noise, M = 64; RMSE and CRPS summed over the QoIs, checked): best update | RMSE |
+  CRPS: cnn_rmse_nt 6200-21300 | 1.608 | 0.909; cnn_crps_nt 33200-42000 | 1.522 | 0.859; nt1_rmse 0-5800 | 7.314 |
+  4.105; nt1_crps 15400-20500 | 7.034 | 3.952; nt7_rmse 26500-33600 | 3.640 | 2.053; nt7_crps 40800-65400 | 3.337 |
+  1.880. rec1_crps (stage1_own, clean): best update 0, CRPS 3.497, RMSE 6.283 (the start, LinReg1's); rec1_rmse wd 3:
+  best update 100-2000, RMSE 6.282 (start 6.283); its CRPS not on the laptop.
+  (c) Table net-loss + net-tend merged (Rik, 2026-12-03: "Yes, fetch them"): pred.jld2 + fits.jld2 of the paired tree's
+  cnn_rmse / cnn_crps wd 0.3, cnn_rmse_wd0 / cnn_crps_wd0, tend80_rmse wd 0.1, tend80_crps wd 0.03, seeds 1-3 (36 files,
+  113 MB, laptop `step3/stage1_paired_snellius/netloss_fetch/`). Scored as results_LSTMS.md 38d-38f / 38l (scratch
+  net_loss.jl: one standardisation, sd(dQ) on 1-10 TU; summed per-QoI RMSE; CRPS of a per-QoI Gaussian fitted to the
+  training window's residuals), seed means; fitted on | wd | RMSE training window | 10-100 TU RMSE / CRPS | 80-100 TU
+  RMSE / CRPS: LinReg lambda = 0 1-10 | -- | 1.121 | 1.181 / 0.655 | 1.139 / 0.635 (the old values exactly); LinReg
+  lambda = 0 1-80 | -- | 1.174 | -- | 1.127 / 0.629 (old exactly); LinReg lambda = 1 1-10 | 2.776 | 2.873 / 1.596 |
+  2.761 / 1.541; CNN RMSE 1-10 | 0.3 | 1.136 | 1.244 / 0.681 | 1.185 / 0.653; CNN CRPS 1-10 | 0.3 | 1.134 | 1.248 /
+  0.681 | 1.188 / 0.653; CNN RMSE 1-10 | 0, never stopped | 0.694 | 2.389 / 1.470 | 2.146 / 1.344; CNN CRPS 1-10 | 0,
+  never stopped | 0.622 | 2.489 / 1.573 | 2.277 / 1.457; CNN RMSE 1-80 | 0.1 | 1.186 | -- | 1.139 / 0.635; CNN CRPS
+  1-80 | 0.03 | 1.176 | -- | 1.136 / 0.633. The old conclusions hold for the three-layer network.
+- **The generators in Table skip-offline** (2026-12-08, the read-through session; Rik: "Yes, both", to revise 7.6's
+  opening on G1 and rest Table skip-offline on a float). Offline first (session scratchpad `g1_trains.jl` / `.log`, the
+  paired tree's selected fits): G1 = `g1_nol` wd 3 s1 (no L, random start; the 2026-11-28 review's "G1 s2" was the
+  superseded first pass), best update 4 900 of 12 900; on 8.2-10 TU against its start (skip refitted on 1-8.2 TU + its
+  MVG, g = 0, same draws) CRPS 3.4761 vs 3.5059 (-0.85 %), ES 1.6629 vs 1.6725 (-0.58 %); error of the mean / in-sample
+  LinReg1's 1.02-1.04 (no gain in the mean); sd (rms, 10-100 TU, deployed refit) 0.92 0.93 0.81 0.78 0.91 0.88 of
+  lambda = 0's constant sd, CV across rows 0.12 / 0.17-0.19, Z-E correlation per band >= 0.999 (Sigma 0.91-0.94). G2 =
+  `g2_nol` wd 0.3 s2, best 36 100: CRPS -59.7 %, ES -56.4 %, error of the mean 0.12-0.87 of LinReg7's. G1 is lambda = 0's
+  mean with a reshaped noise. Then the table rows: `term_owndraws.jl` (md5 5bf2ce42, uncommitted) got a generator branch
+  (mean of 64 draws, common random numbers on every history; a path's noise one sample minus that mean; noise column the
+  rms of that over the rows), three paths, 10-100 TU, per QoI over LinReg1's recorded-history rms; logs session scratchpad
+  `owndraws_G{1,2}.log` (7.6 / 7.9 min). The skip rows reproduce the table (LinReg1 exactly; LinReg7 8.9/13.4 vs 9.0/13.3,
+  path noise). Recorded | noisy | fitted noise: G1 1.0/1.0 1.0/1.0 1.0/1.0 | 1.2/1.2 1.9/1.9 1.3/1.4 | 0.9/0.9 0.8/0.8
+  0.9/0.9; G2 1.0/1.0 1.1/1.2 1.0/1.1 | 1.2/1.2 1.9/2.4 1.2/1.3 | 0.9/0.9 0.8/1.2 1.0/0.9.
+- **The own-noise generators on lambda = 0, G5** (Rik, 2026-12-08, via the read-through session: "the generator on the
+  plain lambda = 0 mean model (LinReg1, unregularized baseline), trained with its own noise, in two versions like
+  G3/G4"; then here "Yes, no extension"). Table 6 has lambda = 1 + generator trained both ways (G2, G4) but on lambda = 0
+  only G1; G3 sits on LinReg°. Recipes `g5_nol` (G5_full) and `g5_diag_nol` (G5_diag): `g3_nol` / `g3_diag_nol` with SKIP
+  = LinReg1, in their own tree `step3/stage1_g5` (home, not scratch), fitted as the paired tree's PREFIT (paired early
+  stopping, epoch refresh), wd {0.3, 1, 3} x seeds 1-3, no extension (NOEXT), the same rescoring and seed rule; the rules
+  in that tree: seeds, the tie rule (reported; both run) and the gates -> its decisions.txt (`G5_full`, `G5_diag`, gen,
+  skip=LinReg1). `run_stage1.sh` (LF md5 69e1543f; G5TREE), `stage1_select.jl` (6b6e147c; G5), both uncommitted,
+  tested on a synthetic tree (wd choice with and without an edge, rules, the chain's seed reads); the paired tree's
+  plan unchanged (320 jobs, 0 not done on Snellius). On Snellius the fit tool is bf90c435 (= HEAD, the G3/G4 build); the
+  old scripts kept as `run_stage1.sh.bak_67bb9c33`, `stage1_select.jl.bak_53355114`. Chain `stage2/g5_chain.sh` (laptop
+  copy `step3/stage2_snellius/g5_chain.sh`, md5 daa96aa7): grid (one task, 18 fits) -> rescore + rules -> per version
+  and seed (all three: Table 7) export, smoke and five long runs (closures `closures/stage1_G5_{full,diag}_s<s>`, on
+  scratch and linked) -> the packed hindcast of each version's chosen seed (decisions.txt),
+  `output/D6_stage1_G5_{full,diag}` (array 1-10, afterok on the version's three exports, so it starts before the long
+  runs) -> stripped copies of the 30 long runs (`stage2_stripped/`).
+  - **First chain wrong, cancelled** (grid 30379724 ... strip 30380101; Rik: "Yes, cancel and redo"): `run_stage1.sh`
+    (4d462146) did not export G5TREE to the parallel fit jobs (`bash -c run_job`), so `recipe_env` failed its tree test
+    ("unary operator expected", 18 times in the grid output, twice in the rescore) and every fit ran without
+    `VAL_PAIRED=1` and `GEN_TOT_REFRESH=epoch` (log: `GEN_TOT_REFRESH = :val`; G3's: `:epoch`), i.e. as `stage1_own`'s
+    G3 no-L fits: best update 0 in 17 of 18 fits (`g5_nol` wd 0.3 s3: 11 200), gate 1 failing for both chosen seeds
+    (s2), own-noise sd / error 0.09-0.26. Its hindcasts had started (afterok on the exports only) and were cancelled
+    after 2-9 min with the long runs (none started), the smoke and the strip. Outputs renamed, nothing deleted:
+    `step3/stage1_g5_nopaired`, `closures/stage1_G5_*_nopaired` (and on scratch), `output/D6_stage1_G5_*_nopaired`,
+    `output/smoke_online/stage1_G5_*_nopaired`; a line in `stage2/jobs.txt`. Fixed: G5TREE in the export line (69e1543f);
+    tested through the real `xargs` path with a stub julia printing its env: all 18 grid fits and both rescores get
+    `VAL_PAIRED=1 GEN_TOT_REFRESH=epoch`, as do the paired tree's g3_nol / g4_diag_nol.
+  - **Second chain** (2026-12-08): grid 30384179, rescore 30384180; G5_full s1 export 30384182 / smoke 30384184 / long
+    30384185-89, s2 30384190 / 30384192 / 30384193-98, s3 30384199 / 30384200 / 30384201-05, hindcast 30384208; G5_diag
+    s1 30384209 / 30384210 / 30384211-15, s2 30384217 / 30384218 / 30384219-23, s3 30384224 / 30384225 / 30384226-30,
+    hindcast 30384231; strip 30384232. All in `stage2/jobs.txt`. The two hindcasts cancelled before they started (Rik:
+    "Yes, hold them", then, user holds being refused on the cluster, "just cancel them and we will submit them"): they
+    are resubmitted once stage 1 is checked (gate 1, best updates of the chosen seeds).
+  - **Own-noise training diverges on lambda = 0** (grid 30384179, first 6 of 18 fits, 2026-12-08 14:17-14:23; the fits
+    now with `GEN_TOT_REFRESH = :epoch`, no tree-test error): every `g5_diag_nol` fit at wd 1 and 3 trains (best update
+    5 500-9 600 / 1 100-1 600) but its own-noise validation ends at 257-277 / 96-102 against 2.78-2.91 at the start,
+    already ~100 at 1 000 updates. wd 3 s2: OWNCHECK CRPS +2906 %, energy +2991 % against its start (FAIL); error of the
+    mean under own noise 24-27 x the start's; on the recorded history the samples' sd / error of their mean 7.3-9.7 and the
+    error of the mean 1.8-2.1 x LinReg1's; injected / drawn noise sd 1.5-1.65; refit, 10-100 TU, error of the sample mean
+    2.5-3.4 x LinReg1's, sd / error 4.5-4.8. The loop has no fixed point here: the generator widens, its noise enters the
+    history, LinReg1 amplifies it (its noisy-history error, Table skip-offline), and the own-noise loss rewards widening
+    further. On LinReg° the same recipe converges (`g3_diag_nol` wd 1 s3: OWNCHECK -5.75 %, sd / error 0.86-1.05).
+    Everything after stage 1 cancelled before it started (Rik: "Yes, cancel after stage 1"): exports, smokes, the 30
+    long runs and the strip (30384182-30384232); grid and rescore kept, so the offline result is complete.
+  - **The grid hit its 1-hour limit** (30384179, 14:11-15:11, TIMEOUT; the rescore 30384180 cancelled by its
+    dependency): 11 of 18 fits done; killed with no output: `g5_nol` wd 0.3 s1-3, wd 1 s1-3, `g5_diag_nol` wd 0.3 s3
+    (each ran >= 60 min). Own-noise validation (start) of the done fits: `g5_nol` wd 3 14.28 (3.02), 13.48 (2.74),
+    13.81 (3.08), best updates 38-60 k, ~5 x the start, wd 3 s2 OWNCHECK CRPS +248 % (FAIL), error of the mean under own
+    noise 2.1-4.9 x the start's, sd / error 0.33-0.90, refit 10-100 TU error of the mean 1.4-4.0 x LinReg1's, sd / error
+    1.7-2.4; `g5_diag_nol` wd 0.3 s1 3.26 (2.84), s2 618 (2.78); wd 1 and 3 as above (96-277). One fit recovers late:
+    `g5_diag_nol` wd 0.3 s1 blows up first (val 312 at 1 k, 576 at 10 k, 102 at 50 k) and settles at 78 600 near a
+    self-consistent noise (own-noise sd / error 0.93-0.99, OWNCHECK CRPS -5.4 % PASS, energy +1.6 %), with a mean worse
+    than LinReg1's (error of the mean 1.1-2.5 x, band 2 2.0 / 2.5), still above its start on validation (+15 %).
+    **Stopped here** (Rik, 2026-12-08: "No, stop here"; the 7 killed fits would need > 1 h): no rerun, no rescore, no
+    seed choice, nothing coupled. G5's result is offline only: the 11 finished fits, every one above its start.
+- **The other seeds of the generators on the recorded history, coupled** (Rik, 2026-12-08, via the read-through
+  session: "long runs of the other two training seeds of the generators trained on the recorded history (G1 on lambda =
+  0, G2 on lambda = 1), to see whether their seed spread is smaller than that of the own-noise generators"; here "Yes,
+  submit"; for Table 7, no hindcast). As seeds_chain.sh for G3/G4: `stage2/seeds_rec_chain.sh` (laptop copy
+  `step3/stage2_snellius/seeds_rec_chain.sh`, md5 cc60355d), the fits of the paired tree at decisions.txt's wd, export
+  gen with the recipe's skip, closures `closures/stage1_G{1,2}_s<s>` (scratch, linked). G1 (`g1_nol` wd 3, deployed s1)
+  s2: export 30386950, smoke 30386951, long 30386952-56; s3: 30386957, 30386958, 30386959-63. G2 (`g2_nol` wd 0.3,
+  deployed s2) s1: 30386964, 30386965, 30386968-72; s3: 30386974, 30386975, 30386977-86. Strip 30386987 (after the 20).
+  Reviewed by an agent (dry run with a stub sbatch, every wrap checked): no defect that changes the runs. Same code as
+  the deployed G1/G2 runs: the cluster checkout is still at b658def3 (their smokes' `code` line), its one local change
+  (`src/ts_lstm.jl`, md5 dc20a77a = the laptop's) dates from 2026-11-27, before them.
+  Done 2026-12-08: 4 exports and smokes pass; 20 long runs of 40 000 steps (G2 s3 replica 3, 30386982, requeued by the
+  system after 2 min on its node, reran fine); strip 30386987 (20 files, 28 MB per closure). Laptop copies
+  `step3/closures/stage1_G{1,2}_s<s>/` (stripped runs, sha256 equal; the exported StochLSTM_seed<s>.jld2), logs in
+  `step3/stage2_snellius/`. Statistics on the laptop (`longrun_stats.jl`, `gate_census.jl`; logs session scratchpad
+  `lrs_g12_seeds.log`, `gate_g12_seeds.log`; the deployed seeds reproduce Table 7 exactly). D (range) | b (%) | SS |
+  long-run CRPS | guard (%), 5 of 5 stable each: **G1** s1 (deployed) 0.44 (0.34-0.67) | -4.5 | 1.22 | 0.400 | 0.52;
+  s2 2.20 (1.93-2.43) | -23.0 | 0.98 | 0.805 | 7.51; s3 0.45 (0.28-0.63) | +2.4 | 0.99 | 0.392 | 0. **G2** s2 (deployed)
+  0.78 (0.67-0.93) | -6.0 | 1.26 | 0.444 | 0.21; s1 0.58 (0.47-0.72) | -4.9 | 1.54 | 0.377 | 1.63; s3 1.89 (1.59-2.02) |
+  -11.2 | 1.57 | 0.728 | 1.00. **Verdict:** training on the recorded history does not narrow the seed spread. On
+  lambda = 0 one seed collapses (G1 s2: b -23 %, SS < 1, guard 7.5 %, as G4's collapsed seeds), the other two are as
+  good as the deployed one; on lambda = 1 one seed is clearly worse (G2 s3 1.89, b -11 %, SS 1.57: no collapse) and
+  one better than the deployed (s1 0.58). Offline the seeds were within 1.6 % (G1: 2.714 / 2.757 / 2.756, the
+  collapsing s2 with the lowest coupling error 0.222) and 7.6 % (G2: 1.028 / 0.979 / 1.054, s3 the worst); the seed
+  rule's score again does not rank the collapse. Only the generators on LinReg° (G3) are robust to the seed.
+- **The other seeds of the nonlinear-term closures, coupled** (Rik, 2026-12-09, via the read-through session: "the best
+  nonlinear term closures", as for G1/G2; here "Core + corr, submit"). `stage2/seeds_more_chain.sh` (laptop copy
+  `step3/stage2_snellius/seeds_more_chain.sh`, md5 bc8d29dc; general: `<name>:<seed>` arguments, recipe, wd, export noise
+  and skip read from decisions.txt, every check before any submission, also on the scratch and smoke names; dry-run
+  with a stub sbatch: 29 jobs for the core four, refusals of a deployed seed, an unknown name and a missing fit; cluster
+  code b658def3 as before). Closures `closures/stage1_<name>_s<s>` under decisions.txt's names (`nt*_corr_i` = `_full`,
+  `_ii` = `_diag`). Jobs (export, smoke, five long runs): nt1_main s2 30422515-21, s3 30422522-29; nt7_main s1
+  30422530-36, s2 30422537-43; nt1_corr_i s2 30422544-50, s3 30422551-57; nt1_corr_ii s2 30422558-64, s3 30422565-71;
+  nt7_corr_i s1 30422572-80, s3 30422581-87; nt7_corr_ii s1 30422588-94, s3 30422595-609; strip 30422610 (after all
+  60). Offline (select_rules.log, the seed rule's own-loss score at the chosen wd): nt1_crps 3.94106 / 3.95831 /
+  3.95689 (s1 deployed), nt7_crps 1.88856 / 1.88516 / 1.86704 (s3), nt1_es 1.94472 / 1.96943 / 1.97994 (s1; seeds 2-3
+  at their start, best update 100 / 0), nt1_esdn 1.98207 / 1.99346 / 1.99938 (s1), nt7_es 1.02176 / 1.02155 / 1.02306
+  (s2), nt7_esdn 0.98032 / 0.97617 / 0.97708 (s2).
+  Done 2026-12-09: 12 exports (translation check <= 3.4e-6; nt1_corr_i s3 6.2e-12: its network is exactly zero, s2
+  5.5e-8 after its 100 updates), 12 smokes PASS, 60 long runs of 40 000 steps, strip 30422610 (60 files). Laptop
+  copies `step3/closures/stage1_<name>_s<s>/` (stripped, sha256 equal; the StochLSTM file), logs in
+  `step3/stage2_snellius/`. Statistics on the laptop (session scratchpad `lrs_nt_seeds.log`, `gate_nt_seeds.log`; every
+  deployed seed reproduces Table 6 exactly). D (range) | b (%) | SS | guard (%), 5 of 5 stable everywhere:
+  nt1_main s1 (deployed) 0.35 (0.23-0.56) | -2.3 | 1.16 | 0.00; s2 0.47 (0.37-0.59) | -2.1 | 1.31 | 0.00; s3 0.40
+  (0.33-0.50) | -1.7 | 1.28 | 0.01. nt7_main s3 (deployed) 0.43 (0.33-0.68) | -4.0 | 1.16 | 0.06; s1 0.32 (0.25-0.51) |
+  -2.8 | 1.24 | 0.08; s2 0.28 (0.28-0.35) | -1.9 | 1.11 | 0. nt1_corr_full (`nt1_corr_i`) s1 (deployed) 0.57 (0.47-0.68)
+  | -3.0 | 1.27 | 0.51; s2 (never left its start) 0.67 (0.48-0.79) | -4.1 | 1.27 | 0.05; s3 (start) 0.66 (0.35-0.83) |
+  -4.0 | 1.26 | 0. nt1_corr_diag (`_ii`) s1 (deployed) 0.56 (0.39-0.80) | -4.5 | 1.29 | 0.74; s2 0.55 (0.47-0.75) | -2.9
+  | 1.27 | 0.03; s3 0.23 (0.22-0.44) | -0.9 | 1.18 | 0.19. nt7_corr_full (`nt7_corr_i`) s2 (deployed) 1.53 (1.37-1.74) |
+  -13.5 | 1.23 | 3.38; s1 1.09 (0.77-1.37) | -9.6 | 1.37 | 3.00; s3 0.72 (0.56-0.88) | -6.5 | 1.03 | 0.00.
+  nt7_corr_diag (`_ii`) s2 (deployed) 0.58 (0.42-0.72) | -6.4 | 1.26 | 0.38; s1 0.50 (0.36-0.69) | -3.6 | 1.09 | 0; s3
+  1.21 (1.00-1.45) | -11.9 | 1.15 | 1.29. **Verdict:** the main nonlinear terms (diagonal head, independent draws) are
+  robust to the seed, like G3 and unlike the generators on lambda = 0 / 1: nt1_main 0.35-0.47, nt7_main 0.28-0.43, no
+  seed above b -4 % or guard 0.1 %; on nt7_main the deployed seed is the worst of three (the seed rule's best offline).
+  The correlated-draw variants spread more: nt7_corr_full 0.72-1.53, nt7_corr_diag 0.50-1.21 (s3 b -12 %), every seed
+  of both behind nt7_main's worst; on LinReg° they overlap with nt1_main (nt1_corr_diag 0.23-0.56, its s3 the best
+  nonlinear term of all; nt1_corr_full's trained s1 0.57, its two untrained seeds 0.66-0.67, i.e. LinReg° with
+  correlated draws, against LinReg°'s 0.76 with independent ones).
+- **The other seeds of the nonlinear terms on the recorded history, coupled** (Rik, 2026-12-09, via the read-through
+  session: "the other seeds of the nonlinear terms trained on the recorded history, to complete Table 7"; here "Yes,
+  submit"; not rec1_*, never coupled). `seeds_more_chain.sh` (md5 c0897604) now reads `SEEDS_DEC` (another file in
+  decisions.txt's format) for closures the rules do not cover: `stage2/rec_decisions.txt` (md5 db2fe846; `rec1nt_crps
+  rec1nt_crps 1 1 head skip=LinReg1_nt`, `rec7_crps rec7_crps 0.3 3 head skip=LinReg7`, as rec_chain.sh exported
+  them); dry-run with a stub sbatch (refusals of a missing file and the deployed seed; 29 jobs). Offline (select_rules.log,
+  seed rule's CRPS at the chosen wd): rec1nt_crps 5.03508 / 5.08450 / 5.06403 (s1 deployed), rec7_crps 2.48772 / 2.45404
+  / 2.44673 (s3); every seed trained (best updates rec1nt_crps wd 1 50 800 / 54 300 / 33 400, rec7_crps wd 0.3 44 600 /
+  49 300 / 41 400). Jobs (export, smoke, five long runs): rec1nt_crps s2 30426588-613, s3 30426617-24; rec7_crps s1
+  30426625-31, s2 30426632-39; strip 30426640.
+  Done 2026-12-09: 4 exports (translation check <= 6.4e-6), 4 smokes PASS, 20 long runs of 40 000 steps, strip (20
+  files). Laptop copies `step3/closures/stage1_rec{1nt,7}_crps_s<s>/` (stripped, sha256 equal), logs in
+  `step3/stage2_snellius/`; statistics on the laptop (session scratchpad `lrs_rec_seeds.log`, `gate_rec_seeds.log`; the
+  deployed seeds reproduce Table 6 exactly). D (range) | b (%) | SS | guard (%), 5 of 5 stable each: rec1nt_crps s1
+  (deployed) 0.90 (0.77-1.13) | -7.3 | 1.33 | 0.31; s2 1.22 (1.12-1.44) | -3.0 | 1.33 | 0.77; s3 1.08 (0.95-1.28) |
+  -6.5 | 1.35 | 0.39. rec7_crps s3 (deployed) 1.62 (1.47-1.95) | -17.3 | 1.27 | 8.87; s1 1.20 (1.07-1.32) | -10.6 | 1.28
+  | 0.51; s2 2.04 (1.85-2.25) | -17.3 | 1.39 | 11.15. **Verdict:** trained on the recorded history the nonlinear term is
+  worse online in every seed on both frozen models: rec1nt_crps 0.90-1.22 against nt1_main's 0.35-0.47, rec7_crps
+  1.20-2.04 against nt7_main's 0.28-0.43; own-noise training wins seed by seed. On LinReg° the deployed seed is the
+  best of three; on lambda = 1 two of three seeds collapse toward a1 (b -17 %, guard 9-11 %). Long-run statistics on the laptop (`longrun_stats.jl`
+    there reproduces G3_full's 0.48 (0.35-0.67), -2.6, 1.02, 0.387 exactly).
+- **Table nc-val on Table net-loss's scale** (2026-12-17/18, review round; Rik's layout, relayed: every row in (a)
+  Table net-loss's units on the recorded history and (b) the network's own loss, RMSE and CRPS each; with the RMSE twin of
+  `rec1nt_crps`). New: recipe `rec1nt_rmse` (`LOSS=rmse`, recorded history, SKIP LinReg1_nt; in PREFIT and WDR; the wd
+  choice knows it; not extended, Rik, 2026-12-18: "we do not extend the weightdecay grid for rec1nt_rmse");
+  `STAGE1_RESCORE_ONLY` (STAGE = rescore of the named recipes only, no rules, decisions.txt untouched); the rescoring
+  writes `skip_alone` (the frozen model refitted on the fit rows, a term of zero, recorded history, CRPS with its
+  fit-row residual sd); `analysis/ncval_table.jl` (every row from the rescore files: per-QoI scores times so / so_dQ, so_dQ
+  the CNN mean's target sd, i.e. dQ's sd over 1-10 TU within 0.2 % -- not over the fit rows, 5.5 % off). The rows trained
+  with their own noise, from the laptop's paired-tree rescore files, (a) RMSE / CRPS | (b) RMSE / CRPS: cnn_rmse_nt 1.389
+  / 0.787 | 1.608 / 0.909; cnn_crps_nt 1.322 / 0.747 | 1.522 / 0.859; nt1_rmse 1.332 / 0.756 | 7.314 / 4.105; nt1_crps
+  1.300 / 0.735 | 7.034 / 3.952; nt7_rmse 1.419 / 0.806 | 3.640 / 2.053; nt7_crps 1.321 / 0.747 | 3.337 / 1.880 (the old
+  table's values in (b), exactly).
+- **Scratch purge** (found 2026-12-18): the paired tree on scratch has lost its rescore files, logs and most fits (left:
+  chosen_wd.txt, decisions.txt and 38 fits.jld2, among them rec7_crps s1, s2 and rec1nt_crps s2, s3); the laptop's 24
+  rescore files (job 29870174, no rec recipe) are the only ones left. The five recipes on the recorded history refitted at
+  their chosen wd with rec1nt_rmse's grid, in a new tree in home, `step3/stage1_ncval` (`STAGE1_SUB`; fitted as PREFIT;
+  `run_stage1.sh` 5197b2d8, `stage1_select.jl` ecef0ca5, `cnn_mean_fit.jl` 3baa6a2f, LF, synced, the old ones kept as
+  `.bak_<md5>`; Rik, 2026-12-18: "Yes, submit it"): job 30714865 (array 1, 24 fits by `STAGE1_ONLY`), output
+  `stage1_ncval/grid_<job>_1.out`. Check: the refits must reproduce the stored validation losses and best updates
+  (`select_wd_ext.log` of the second pass; card above): rec1_crps wd 0.3 3.49697 in every seed at update 0; rec1_rmse wd 3
+  6.28266 / 6.28080 / 6.28285 at 1300 / 100 / 2000; rec7_rmse wd 0.3 2.51545 / 2.51936 / 2.51955 at 31 900 / 42 300 /
+  49 300; rec7_crps wd 0.3 1.40627 / 1.40774 / 1.41115 at 44 600 / 49 300 / 41 400; rec1nt_crps wd 1 seed mean 2.7274 at
+  50 800 / 54 300 / 33 400.
+  Done 2026-12-18 in 11 min, 24 of 24: every refit reproduces its stored validation loss (to the 4 decimals printed) and
+  best update. rec1nt_rmse (validation RMSE loss per seed; best updates): wd 0.3 4.9305 / 4.9596 / 4.9609 (mean 4.9503;
+  20 100 / 20 200 / 12 400), **1** 4.8842 / 4.8829 / 4.8864 (mean 4.8845; 39 400 / 49 400 / 41 100), 3 5.1562 / 5.1462
+  / 5.1488 (mean 5.1504): wd 1, inside the grid. `stage1_ncval/chosen_wd.txt` written by hand (the wd choice over this
+  tree would skip the five single-wd recipes): rec1nt_rmse 1 and the five chosen wd above. Rescore of the six
+  (`STAGE1_RESCORE_ONLY`): job 30715246, output `stage1_ncval/rescore_<job>_1.out`, scores `stage1_ncval/rescore/<recipe>.jld2`.
+  Done 2026-12-18 (1 min): V107 exact for all 18 seeds; the own-noise CRPS of rec7_crps (2.48772 / 2.45404 / 2.44673) and
+  rec1nt_crps (5.03508 / 5.08450 / 5.06403) equal the purged rescore's (above). Laptop copy
+  `step3/stage1_ncval_snellius/` (rescore files md5-equal, logs, fits.jld2, the job outputs). **Table nc-val**
+  (`analysis/ncval_table.jl`; seed means; (a) Table net-loss's units, recorded history, RMSE / CRPS | (b) own loss RMSE /
+  CRPS | best update | wd): cnn_rmse_nt 1.389 / 0.787 | 1.608 / 0.909 | 6200-21300 | 0.3; cnn_crps_nt 1.322 / 0.747 |
+  1.522 / 0.859 | 33200-42000 | 0.3; rec1_rmse 1.098 / 0.616 | 6.282 / 3.496 | 100-2000 | 3; rec1_crps 1.098 / 0.616 |
+  6.283 / 3.497 | 0 | 0.3; rec1nt_rmse 1.118 / 0.628 | 4.884 / 2.726 | 39400-49400 | 1; rec1nt_crps 1.116 / 0.626 |
+  4.880 / 2.727 | 33400-54300 | 1; nt1_rmse 1.332 / 0.756 | 7.314 / 4.105 | 0-5800 | 1; nt1_crps 1.300 / 0.735 | 7.034 /
+  3.952 | 15400-20500 | 1; rec7_rmse 1.096 / 0.616 | 2.518 / 1.410 | 31900-49300 | 0.3; rec7_crps 1.095 / 0.615 | 2.516 /
+  1.408 | 41400-49300 | 0.3; nt7_rmse 1.419 / 0.806 | 3.640 / 2.053 | 26500-33600 | 1; nt7_crps 1.321 / 0.747 | 3.337 /
+  1.880 | 40800-65400 | 0.3. The frozen models alone (refitted on the fit rows as the terms' stage 1, (a)): LinReg1
+  1.098 / 0.616, LinReg1_nt 1.333 / 0.748, LinReg7 2.879 / 1.620. Checks: LinReg1 alone equals Table net-loss's lambda =
+  0 refit on the same rows exactly (1.09787 / 0.61583); Table net-loss scores 720 validation rows (record columns
+  3281-4000), the stage-1 rescoring 719 (to 3999): 1.0991 / 0.6166 there. lambda = 1: Table net-loss's refit
+  standardises q on the fitted window, the terms' frozen model (`skip_heldout.jl`) keeps the deployed LinReg7's scaling,
+  and a ridge fit depends on it: 2.946 / 1.658 on the 719 rows against 2.879 / 1.620. On the recorded history the
+  lambda = 1 + CNN term is the only network below lambda = 0 (1.095-1.096 against 1.098).
+- **Table net-loss and Fig. net-fitrows on the fits' own validation rows** (2026-12-18, Rik: "lets make this the same for
+  both"): `netloss_table.jl` (`split_rows`) and `fitrows_fig.jl` (`ls_reference`) ran the rows to record column n = b, whose
+  target q^{n+1} lies past the window: one validation row more than the networks were validated on (720 / 6320 against
+  719 / 6319). Now n <= b - 1: the networks' recomputed validation losses equal their stored ones within 2.7e-7 (before
+  9.9e-4, put down to Float32 training; the check is now 1e-5), and Fig. net-fitrows' least squares equals the fits' stored
+  `ls_sse` / `ls_crps` (0.2050 / 0.6158). Table net-loss, 1-8.2 / 8.2-10 TU (fit | val RMSE | val CRPS): LinReg lambda = 0
+  1.130 | 1.098 | 0.616; lambda = 1 3.012 | 2.946 | 1.658; CNN RMSE wd 0.3 1.140 | 1.108 | 0.622; CNN CRPS wd 0.3 1.140 |
+  1.107 | 0.621; wd 0 best iterate RMSE 1.157 | 1.217 | 0.685, CRPS 1.139 | 1.342 | 0.772 (no seed passes least squares,
+  0.6-1.3 % above at wd 0.3); 1-64.2 / 64.2-80 TU unchanged at three decimals (LinReg lambda = 0 1.143 | 1.205 | 0.666,
+  lambda = 1 1.831 | 1.926 | 1.069, CNN RMSE 1.151 | 1.218 | 0.673, CNN CRPS 1.144 | 1.219 | 0.673). Fig. net-fitrows
+  regenerated (`analysis/figures/paper/net_fitrows_curves.pdf`).
 
 ## Checks
 

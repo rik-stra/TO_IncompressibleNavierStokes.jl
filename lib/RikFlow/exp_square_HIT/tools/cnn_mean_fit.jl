@@ -104,6 +104,11 @@ const CREFIT = envc("REFIT", "0") == "1"
 # Rik, 2026-11-02, the wd-0 row of Table tab: net-loss).
 const CREFIT_UPD = Symbol(envc("REFIT_UPD", "best"))
 CREFIT_UPD in (:best, :last) || error("RIKFLOW_CNN_REFIT_UPD must be best or last; got $CREFIT_UPD")
+# RIKFLOW_CNN_FITLOG = 1 (2026-12-07, Rik: "crps training loss for the crps trained models and rmse training loss for
+# the rmse trained models", for Fig. net-fitrows): at each validation also the per-QoI rms of the residual on the clean
+# fit rows (`hist.fit_rms`) and the training loss on all fit rows (`hist.fit_loss`). Outside the gradient, no random
+# numbers drawn: the training is the same with it on or off. LOSS = rmse / crps without input noise only.
+const CFITLOG = envc("FITLOG", "0") == "1"
 const CDEV = Symbol(envc("DEVICE", "cpu"))
 CDEV in (:cpu, :gpu) || error("RIKFLOW_CNN_DEVICE must be cpu or gpu; got $CDEV")
 CDEV === :gpu && @eval using cuDNN                          # NNlib's cuDNN extension: Lux's Conv on CuArrays
@@ -921,6 +926,19 @@ if !isempty(CRESCORE)
         return (; rmse_q = rmsq(rr), rmse = sum(rmsq(rr)), crps_q, crps = sum(crps_q), nll = gnll(rr, S),
                 es = RF.energy_fair_samples(X, Y), vs = vs_samples(X, Y))
     end
+    # the frozen model alone (STAGE1 = heldout_skip: the refitted skip + its MVG mean, a term of zero) on the recorded
+    # history, its CRPS with the per-QoI sd of its residual on the fit rows (2026-12-17, review round: Table nc-val on
+    # Table net-loss's scale)
+    skip_alone = if CSTAGE1 === :heldout_skip
+        sdz = vec(std(S1H.Ytr; dims = 2))
+        cz = vec(mean(RF.crps_gaussian.(0.0, sdz, Yvr); dims = 2))
+        (; rmse_q = rmsq(Yvr), rmse = sum(rmsq(Yvr)), crps_q = cz, crps = sum(cz), sd_fit = sdz)
+    else
+        nothing
+    end
+    skip_alone === nothing ||
+        @printf("rescore skip alone (%s refitted on the fit rows) clean | RMSE %.4f [%s] | CRPS %.4f (fit-row sd %s)\n", SKIP,
+                skip_alone.rmse, fmtr(skip_alone.rmse_q), skip_alone.crps, fmtr(skip_alone.sd_fit))
     outr = Dict{String,Any}()
     for run in String.(split(CRESCORE, ","))
         F = load(joinpath(TO_folder, run, "fits.jld2"))
@@ -970,7 +988,8 @@ if !isempty(CRESCORE)
     end
     rout = joinpath(TO_folder, envc("RESCORE_OUT", "step3/stage1/rescore/rescore") * ".jld2")
     mkpath(dirname(rout))
-    jldsave(rout; out = outr, M = Mr, nva, deploy = rdep, skip = SKIP, target_scale = TARGET_SCALE, so, mo, loss = CLOSS)
+    jldsave(rout; out = outr, M = Mr, nva, deploy = rdep, skip = SKIP, target_scale = TARGET_SCALE, so, mo, loss = CLOSS,
+            skip_alone)
     exit()
 end
 
@@ -1045,6 +1064,10 @@ function fit_cnn(C, lr, wd, seed)
     best = (; val = vloss(ps), ps = deepcopy(ps), update = 0)
     # fit: 0.5 SSE on the clean fit rows at each validation, the training curve next to the validation one
     hist = (; update = Int[], val = Float64[], lr = Float64[], fit = Float64[], valb = Float64[])   # valb: PAIRED's best
+    if CFITLOG
+        CLOSS in (:rmse, :crps) && CINN === :none && !ESL || error("RIKFLOW_CNN_FITLOG = 1: LOSS = rmse / crps without input noise only")
+        hist = merge(hist, (; fit_rms = Vector{Float64}[], fit_loss = Float64[]))
+    end
     cur, since_best, since_decay, upd, stop = T(lr), 0, 0, 0, :cap
     nb = fld(ntr, CST.batch)
     while upd < CST.max_updates
@@ -1081,6 +1104,10 @@ function fit_cnn(C, lr, wd, seed)
             vb = PAIRED ? vloss_at(best.ps, ps) : best.val              # the best so far under the current noise
             push!(hist.update, upd); push!(hist.val, v); push!(hist.lr, cur)
             push!(hist.fit, 0.5 * sum(abs2, Yt .- Float64.(Array(out(ps, Atr_d, Qtr_d)))) / ntr)
+            if CFITLOG
+                push!(hist.fit_rms, rmsq(Yt .- Float64.(Array(out(ps, Atr_d, Qtr_d)))))
+                push!(hist.fit_loss, Float64(loss(ps, Atr_d, Qtr_d, Ytd)))
+            end
             PAIRED && push!(hist.valb, vb)
             if v < vb
                 best = (; val = v, ps = deepcopy(ps), update = upd)
